@@ -96,7 +96,7 @@ priv fn has_webview2() -> bool needs { std.sys.Env, std.sys.Process } {
 priv fn tools() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let out: Vec<(str, str)> = []
     out.push(("Blood", if blood_path() is .Some(path) && there(path) { "" } else {
-        "get 0.0.19 from https://github.com/anomalyco/blood and put blood.exe on PATH (or set BLOOD)"
+        "get 0.0.19 as https://github.com/hectoragofi/vessel/blob/main/docs/SETUP.md says"
     }))
     out.push(("LLVM", if llvm_path("clang.exe").is_some() && llvm_path("llvm-objcopy.exe").is_some() { "" } else {
         "get it from https://github.com/llvm/llvm-project/releases"
