@@ -1,0 +1,169 @@
+namespace vessel
+
+/// The largest request the protocol reads.
+pub const MAX_REQUEST: u64 = 4_194_304
+/// Longest request id and command name accepted.
+pub const MAX_NAME: u64 = 128
+
+@derive(std.Eq, Copy)
+pub enum ErrorCode {
+    BadRequest
+    UnknownCommand
+    BadArgs
+    Denied
+    NeedsApproval
+    Stale
+    OutsideScope
+    NotFound
+    Failed
+    TooLarge
+}
+
+pub fn ErrorCode.text(c: ErrorCode) -> str {
+    match c {
+        .BadRequest => "bad_request",
+        .UnknownCommand => "unknown_command",
+        .BadArgs => "bad_args",
+        .Denied => "denied",
+        .NeedsApproval => "needs_approval",
+        .Stale => "stale",
+        .OutsideScope => "outside_scope",
+        .NotFound => "not_found",
+        .Failed => "failed",
+        .TooLarge => "too_large",
+    }
+}
+
+/// A parsed request. It has no caller: the transport says who is asking.
+pub struct Request {
+    pub id: str
+    pub cmd: str
+    /// The `args` object, re-encoded compactly.
+    pub args: str
+}
+
+/// Why a request was refused.
+pub struct Reject {
+    pub id: str
+    pub code: ErrorCode
+    pub message: str
+}
+
+priv fn bad(id: str, message: str) -> Reject {
+    Reject { id: id.clone(), code: .BadRequest, message: message.clone() }
+}
+
+/// Whether any object in `n` names the same key twice.
+priv fn has_duplicate_keys(n: std.json.DocNode) -> bool {
+    if n.is_object() {
+        let seen: Set<str> = Set.new()
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            if !seen.insert(f.key_str()) { return true }
+            if has_duplicate_keys(f.value) { return true }
+        }
+    }
+    if n.is_array() {
+        let elems = n.elems()
+        while elems.next(n) is .Some(e) {
+            if has_duplicate_keys(e) { return true }
+        }
+    }
+    false
+}
+
+/// Parses one version 1 request. Strict: exactly `v`, `id`, `cmd` and `args`, no duplicates.
+pub fn parse_request(bytes: [u8]) -> Request fails { Reject } {
+    if bytes.len() > MAX_REQUEST {
+        fail Reject { id: "", code: .TooLarge, message: "request is over 4 MiB" }
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 64, surrogates: .Reject })?
+    } catch {
+        std.json.Bad { .. } => fail bad("", "not valid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() { fail bad("", "not a JSON object") }
+    if has_duplicate_keys(root) { fail bad("", "a key is repeated") }
+    let id: str = ""
+    let cmd: str = ""
+    let args: str = ""
+    let version: u64 = 0
+    let extra: bool = false
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        if f.key_eq("v") {
+            version = f.value.as_u64() ?? 0
+        } else if f.key_eq("id") {
+            if f.value.as_str() is .Some(s) { id = s.clone() }
+        } else if f.key_eq("cmd") {
+            if f.value.as_str() is .Some(s) { cmd = s.clone() }
+        } else if f.key_eq("args") {
+            if f.value.is_object() { args = f.value.encode() }
+        } else {
+            extra = true
+        }
+    }
+    if id.is_empty() || id.len() > MAX_NAME { fail bad("", "`id` must be a string of 1 to 128 bytes") }
+    if extra { fail bad(id, "unknown field") }
+    if version != 1 { fail bad(id, "`v` must be 1") }
+    if cmd.is_empty() || cmd.len() > MAX_NAME { fail bad(id, "`cmd` must be a string of 1 to 128 bytes") }
+    if args.is_empty() { fail bad(id, "`args` must be an object") }
+    Request { id, cmd, args }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn finish(move out: std.bytes.Bytes) -> str {
+    // Only str is ever pushed, so the fallback is for the type checker.
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "null" }
+}
+
+/// Whether `text` is one well-formed JSON value.
+pub fn is_json(text: str) -> bool {
+    try {
+        std.json.Doc.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// `{"v":1,"id":..,"ok":false,"error":{..}}`
+pub fn failure_text(id: str, code: ErrorCode, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"id\":")
+    push_json_str(mut out, id)
+    out.push_str(",\"ok\":false,\"error\":{\"code\":")
+    push_json_str(mut out, code.text())
+    out.push_str(",\"message\":")
+    push_json_str(mut out, message)
+    out.push_str("}}")
+    finish(move out)
+}
+
+/// `{"v":1,"id":..,"ok":true,"value":..}`. A `value` that is not JSON becomes a `failed` reply.
+pub fn success_text(id: str, value: str) -> str {
+    if !is_json(value) { return failure_text(id, .Failed, "the command returned invalid JSON") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"id\":")
+    push_json_str(mut out, id)
+    out.push_str(",\"ok\":true,\"value\":")
+    out.push_str(value)
+    out.push_str("}")
+    finish(move out)
+}
+
+/// `{"v":1,"event":..,"data":..}`
+pub fn event_text(name: str, data: str) -> str fails { std.json.Bad } {
+    std.json.Doc.parse(data)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"event\":")
+    push_json_str(mut out, name)
+    out.push_str(",\"data\":")
+    out.push_str(data)
+    out.push_str("}")
+    finish(move out)
+}

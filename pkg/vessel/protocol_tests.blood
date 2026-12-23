@@ -1,0 +1,99 @@
+namespace vessel
+
+priv fn code_of(text: str) -> str {
+    try {
+        parse_request(text)?
+        "ok"
+    } catch {
+        Reject { code, .. } => code.text(),
+    }
+}
+
+test "a well formed request parses" {
+    let r = parse_request(r#"{"v":1,"id":"7","cmd":"notes.save","args":{"path":"a.md","body":"hi"}}"#)?
+    assert r.id == "7"
+    assert r.cmd == "notes.save"
+    assert r.args == r#"{"path":"a.md","body":"hi"}"#
+}
+
+test "malformed requests are bad_request" {
+    assert code_of("") == "bad_request"
+    assert code_of("nonsense") == "bad_request"
+    assert code_of("[1]") == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{}} extra"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{}}{}"#) == "bad_request"
+    assert code_of(r#"{"v":2,"id":"1","cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":1.0,"id":"1","cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":"1","id":"1","cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"id":"1","cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":1,"cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"","cmd":"a","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","args":{}}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a"}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":[]}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{"p":"x","p":"y"}}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{},"cmd":"b"}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{"s":"\ud800"}}"#) == "bad_request"
+}
+
+// Rule: the caller is never part of the message.
+test "a request cannot name its caller or approve anything" {
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{},"caller":"ui"}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{},"approve":"a1"}"#) == "bad_request"
+    assert code_of(r#"{"v":1,"id":"1","cmd":"a","args":{},"approved":true}"#) == "bad_request"
+}
+
+test "a request over 4 MiB is too_large" {
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"v":1,"id":"1","cmd":"a","args":{"s":""#)
+    for _ in 0..MAX_REQUEST { body.push_byte('x') }
+    body.push_str(r#""}}"#)
+    let code: str = try {
+        parse_request(body.view_of())?
+        "ok"
+    } catch {
+        Reject { code, .. } => code.text(),
+    }
+    assert code == "too_large"
+}
+
+test "invalid UTF-8 and deep nesting are refused" {
+    let raw: Vec<u8> = std.bytes.of_str(r#"{"v":1,"id":"1","cmd":"a","args":{"s":"?"}}"#)
+    for i in 0..raw.len() {
+        if raw[i] == '?' { raw.items[i] = 0xff }
+    }
+    let code: str = try {
+        parse_request(raw.view_of())?
+        "ok"
+    } catch {
+        Reject { code, .. } => code.text(),
+    }
+    assert code == "bad_request"
+    let deep = std.bytes.Bytes.new()
+    deep.push_str(r#"{"v":1,"id":"1","cmd":"a","args":{"s":"#)
+    for _ in 0..500 { deep.push_byte('[') }
+    for _ in 0..500 { deep.push_byte(']') }
+    deep.push_str("}}")
+    let nested: str = try {
+        parse_request(deep.view_of())?
+        "ok"
+    } catch {
+        Reject { code, .. } => code.text(),
+    }
+    assert nested == "bad_request"
+}
+
+test "replies have the version 1 shape and escape text" {
+    assert success_text("1", "[1,2]") == r#"{"v":1,"id":"1","ok":true,"value":[1,2]}"#
+    assert failure_text("a\"b", .Stale, "x\ny") == r#"{"v":1,"id":"a\"b","ok":false,"error":{"code":"stale","message":"x\ny"}}"#
+    assert success_text("1", "not json").contains("\"code\":\"failed\"")
+    assert success_text("1", r#"1,"ok":false"#).contains("\"code\":\"failed\"")
+    assert event_text("changed", r#"{"n":1}"#)? == r#"{"v":1,"event":"changed","data":{"n":1}}"#
+}
+
+test "every error code in the plan has its wire name" {
+    let codes: Vec<ErrorCode> = [.BadRequest, .UnknownCommand, .BadArgs, .Denied, .NeedsApproval, .Stale, .OutsideScope, .NotFound, .Failed, .TooLarge]
+    let names: Vec<str> = []
+    for c in codes { names.push(c.text()) }
+    assert std.text.join(names, " ") == "bad_request unknown_command bad_args denied needs_approval stale outside_scope not_found failed too_large"
+}

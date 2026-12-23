@@ -1,0 +1,135 @@
+namespace vessel.command_tests
+
+@derive(std.Json)
+pub enum Kind { Plain, Rich, Tagged { tag: str } }
+
+@derive(std.Json)
+pub struct Meta { pinned: bool, rank: i32 }
+
+@derive(std.Json)
+pub struct Note { title: str, ratio: f64, maybe: Option<str>, items: Vec<Meta>, kind: Kind }
+
+@derive(vessel.Command)
+pub fn kinds(on: bool, ratio: f64, n: u32, big: u64, maybe: Option<str>, items: Vec<Meta>, kind: Kind) -> u64 {
+    big
+}
+
+@derive(vessel.Command)
+pub fn echo(note: Note) -> Note { note.clone() }
+
+@derive(vessel.Command)
+pub fn too_big() -> u64 { 9007199254740993 }
+
+@derive(vessel.Command)
+pub fn ping() { }
+
+@derive(vessel.Command)
+pub fn load(path: str) -> u64 needs { vessel.ReadFiles } fails { vessel.FileError } {
+    vessel.ReadFiles.read(path)?.len()
+}
+
+@derive(vessel.Command)
+pub fn drop_it(path: str) needs { vessel.WriteFiles } fails { vessel.FileError } {
+    vessel.WriteFiles.remove(path)?
+}
+
+@derive(vessel.Danger)
+pub fn wipe() { }
+
+@derive(vessel.Danger)
+pub fn wipe_file(path: str) needs { vessel.ReadFiles } fails { vessel.FileError } {
+    let _ = vessel.ReadFiles.read(path)?
+}
+
+pub struct Clash { pub message: str }
+pub struct Coded { pub code: vessel.ErrorCode, pub message: str }
+pub struct Bare { pub at: u64, pub why: str }
+
+@derive(vessel.Command)
+pub fn fails_three(which: u8) -> bool fails { Clash, Coded, Bare } {
+    if which == 0 { fail Clash { message: "clash" } }
+    if which == 1 { fail Coded { code: .Stale, message: "old" } }
+    if which == 2 { fail Bare { at: 7, why: "because" } }
+    true
+}
+
+priv fn said(r: vessel.Reply) -> str {
+    match r {
+        .Ok { json } => "ok $json",
+        .Failed { code, message } => "${code.text()} $message",
+    }
+}
+
+priv const GOOD: str = r#"{"on":true,"ratio":1.5,"n":3,"big":7,"maybe":null,"items":[{"pinned":true,"rank":-2}],"kind":{"Tagged":{"tag":"a"}}}"#
+
+/// [[GOOD]] with one piece of text replaced.
+priv fn kinds_with(from: str, to: str) -> str {
+    said(kinds_call(GOOD.replace(from, to)))
+}
+
+test "decoding accepts exactly the arguments" {
+    assert said(kinds_call(GOOD)) == "ok 7"
+    assert said(ping_call("{}")) == "ok null"
+}
+
+test "decoding refuses every other shape" {
+    assert kinds_with("\"on\":true,", "") == "bad_args args: missing field on"
+    assert kinds_with("\"maybe\":null,", "") == "bad_args args: missing field maybe"
+    assert kinds_with("\"on\":true,", "\"on\":true,\"extra\":1,") == "bad_args args: unknown field extra"
+    assert kinds_with("\"on\":true,", "\"on\":true,\"__proto__\":1,") == "bad_args args: unknown field __proto__"
+    assert kinds_with("\"on\":true,", "\"on\":true,\"on\":false,") == "bad_args args: duplicate field on"
+    assert kinds_with("\"on\":true", "\"on\":1") == "bad_args args.on: expected boolean"
+    assert kinds_with("\"on\":true", "\"on\":null") == "bad_args args.on: expected boolean"
+    assert kinds_with("\"ratio\":1.5", "\"ratio\":\"1.5\"") == "bad_args args.ratio: expected number"
+    assert kinds_with("\"n\":3", "\"n\":3.5") == "bad_args args.n: expected an integer"
+    assert kinds_with("\"n\":3", "\"n\":\"3\"") == "bad_args args.n: expected integer"
+    assert kinds_with("\"n\":3", "\"n\":-1") == "bad_args args.n: integer -1 out of range"
+    assert kinds_with("\"n\":3", "\"n\":4294967296") == "bad_args args.n: integer 4294967296 out of range"
+    assert kinds_with("\"big\":7", "\"big\":9007199254740993") == "bad_args args.big: integer 9007199254740993 out of range"
+    assert kinds_with("\"big\":7", "\"big\":99999999999999999999") == "bad_args args.big: integer out of range"
+    assert kinds_with("\"maybe\":null", "\"maybe\":3") == "bad_args args.maybe: expected string"
+    assert kinds_with("\"rank\":-2", "\"rank\":-2,\"z\":1") == "bad_args args.items[0]: unknown field z"
+    assert kinds_with(",\"rank\":-2", "") == "bad_args args.items[0]: missing field rank"
+    assert kinds_with("[{\"pinned\":true,\"rank\":-2}]", "{}") == "bad_args args.items: expected array"
+    assert kinds_with("{\"Tagged\":{\"tag\":\"a\"}}", "\"Nope\"") == "bad_args args.kind: matches no variant"
+    assert kinds_with("{\"Tagged\":{\"tag\":\"a\"}}", "\"Tagged\"") == "bad_args args.kind: matches no variant"
+    assert kinds_with("\"tag\":\"a\"", "\"tag\":\"a\",\"x\":1") == "bad_args args.kind: matches no variant"
+    assert said(kinds_call("[]")) == "bad_args args: expected object"
+    assert said(kinds_call("{")) == "bad_args arguments are not JSON"
+    assert said(kinds_call("")) == "bad_args arguments are not JSON"
+    assert said(kinds_call("{} {}")) == "bad_args arguments are not JSON"
+    assert said(ping_call("{\"a\":1}")) == "bad_args args: unknown field a"
+}
+
+test "results are encoded and checked" {
+    let note: str = r#"{"title":"t","ratio":0.5,"maybe":"m","items":[{"pinned":false,"rank":1}],"kind":"Rich"}"#
+    assert said(echo_call("{\"note\":$note}")) == "ok $note"
+    assert said(too_big_call("{}")) == "failed result: integer 9007199254740993 out of range"
+}
+
+test "risk comes from needs, and danger raises it" {
+    assert ping_spec().risk is .Read
+    assert load_spec().risk is .Read
+    assert drop_it_spec().risk is .Write
+    assert wipe_spec().risk is .Danger
+    assert wipe_file_spec().risk is .Danger
+}
+
+test "a spec names itself, its services and its types" {
+    let s: vessel.Spec = load_spec()
+    assert s.name == "vessel.command_tests.load"
+    assert s.services.len() == 1 && s.services[0] == "vessel.ReadFiles"
+    assert s.ts_args == "{ path: string }"
+    assert s.ts_value == "number"
+    assert s.args_schema == r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
+    assert ping_spec().ts_args == "Record<string, never>"
+    assert ping_spec().ts_value == "null"
+    assert echo_spec().ts_args == "{ note: { title: string; ratio: number; maybe: string | null; items: ({ pinned: boolean; rank: number })[]; kind: \"Plain\" | \"Rich\" | { Tagged: { tag: string } } } }"
+}
+
+test "declared failures become replies" {
+    assert said(fails_three_call(r#"{"which":0}"#)) == "failed clash"
+    assert said(fails_three_call(r#"{"which":1}"#)) == "stale old"
+    assert said(fails_three_call(r#"{"which":2}"#)) == "failed vessel.command_tests.Bare at=7 why=because"
+    assert said(fails_three_call(r#"{"which":3}"#)) == "ok true"
+}

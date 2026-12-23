@@ -1,0 +1,252 @@
+namespace vessel
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/sub")?
+    std.sys.write_text("/app/a.txt", "one")?
+    std.sys.write_text("/app/sub/b.txt", "two")?
+}
+
+priv fn names(dir: str) -> str needs { ReadFiles } fails { FileError } {
+    let out: Vec<str> = []
+    for e in ReadFiles.list(dir)? { out.push(e.name.clone()) }
+    std.text.join(out, " ")
+}
+
+/// The disk is as `fixture` left it.
+priv fn untouched() -> bool needs { std.sys.Fs } {
+    tree() == "/app/a.txt=one /app/sub/ /app/sub/b.txt=two"
+}
+
+priv fn kinds(changes: [Change]) -> str {
+    let out: Vec<str> = []
+    for c in changes {
+        let was: str = match c.before { .Absent => "-", .Dir => "d", .File(_) => "f" }
+        let now: str = match c.after { .Absent => "-", .Dir => "d", .File(_) => "f" }
+        out.push("${c.path}:$was$now")
+    }
+    std.text.join(out, " ")
+}
+
+test "a command reads its own writes while the disk stays unchanged" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Files(["/app"], false) } {
+            Session.begin(.Rehearse)
+            write_text("a.txt", "changed")?
+            write_text("new.txt", "n")?
+            assert read_text("a.txt")? == "changed"
+            assert read_text("/app/new.txt")? == "n"
+            assert names("")? == "a.txt new.txt sub"
+            assert ReadFiles.hash("a.txt")? == hash_bytes(std.bytes.of_str("changed").view_of())
+            WriteFiles.remove("new.txt")?
+            WriteFiles.remove("a.txt")?
+            assert !ReadFiles.exists("a.txt")?
+            assert names(".")? == "sub"
+            assert (try WriteFiles.remove("sub")).is_err()
+            WriteFiles.rename("sub/b.txt", "c.txt")?
+            WriteFiles.make_dir("x/y")?
+            write_text("x/y/z", "z")?
+            WriteFiles.remove("sub")?
+            assert names(".")? == "c.txt x"
+            assert read_text("c.txt")? == "two"
+            assert ReadFiles.info("c.txt")?.size == 3
+            assert ReadFiles.info("x")?.is_dir
+            let rec = Session.end()
+            assert rec.violation.is_none()
+            assert kinds(rec.changes.view_of()) == "/app/a.txt:f- /app/c.txt:-f /app/sub:d- /app/sub/b.txt:f- /app/x:-d /app/x/y:-d /app/x/y/z:-f"
+            assert rec.moves.len() == 1
+        }
+        assert untouched()
+    }
+}
+
+test "renaming a folder moves what is in it" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Files(["/app"], false) } {
+            Session.begin(.Rehearse)
+            WriteFiles.rename("sub", "other")?
+            assert read_text("other/b.txt")? == "two"
+            assert !ReadFiles.exists("sub/b.txt")?
+            assert (try WriteFiles.rename("other", "other/in")).is_err()
+            let rec = Session.end()
+            assert kinds(rec.changes.view_of()) == "/app/other:-d /app/other/b.txt:-f /app/sub:d- /app/sub/b.txt:f-"
+        }
+        assert untouched()
+    }
+}
+
+test "writing the same bytes back records no change" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Files(["/app"], false) } {
+            Session.begin(.Rehearse)
+            write_text("a.txt", "one")?
+            write_text("tmp", "t")?
+            WriteFiles.remove("tmp")?
+            assert Session.end().changes.is_empty()
+        }
+    }
+}
+
+priv fn attempt(n: u64) needs { WriteFiles } fails { FileError } {
+    if n == 0 { write_text("a.txt", "x")? }
+    else if n == 1 { WriteFiles.remove("a.txt")? }
+    else if n == 2 { WriteFiles.rename("a.txt", "b")? }
+    else { WriteFiles.make_dir("q")? }
+}
+
+priv fn denied(rec: Recording) -> bool {
+    match rec.violation {
+        .Some(v) => v.code == .Denied,
+        .None => false,
+    }
+}
+
+// Rule: a command marked read that tries to write fails with denied.
+test "a read call refuses every write and says so afterwards" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Files(["/app"], false) } {
+            for n in 0..4 {
+                Session.begin(.ReadOnly)
+                assert read_text("a.txt")? == "one"
+                assert (try attempt(n)).is_err()
+                let rec = Session.end()
+                assert rec.changes.is_empty()
+                assert denied(rec)
+            }
+            // Between calls nothing works at all.
+            assert (try read_text("a.txt")).is_err()
+            assert (try write_text("a.txt", "x")).is_err()
+        }
+        assert untouched()
+    }
+}
+
+priv fn use_path(how: u64, path: str) needs { ReadFiles, WriteFiles } fails { FileError } {
+    if how == 0 { let _ = ReadFiles.read(path)? }
+    else if how == 1 { write_text(path, "pwned")? }
+    else if how == 2 { let _ = ReadFiles.exists(path)? }
+    else if how == 3 { WriteFiles.make_dir(path)? }
+    else if how == 4 { WriteFiles.remove(path)? }
+    else if how == 5 { let _ = ReadFiles.info(path)? }
+    else if how == 6 { let _ = ReadFiles.hash(path)? }
+    else if how == 7 { WriteFiles.rename(path, "taken")? }
+    else { WriteFiles.rename("Hello.txt", path)? }
+}
+
+/// Whether every way of using `path` is stopped as outside the app's folders.
+priv fn blocked(path: str) -> bool needs { ReadFiles, WriteFiles, Session } {
+    for how in 0..9 {
+        // An empty folder to list is the app folder itself.
+        Session.begin(.Rehearse)
+        let failed: bool = (try use_path(how, path)).is_err()
+        let rec = Session.end()
+        let outside: bool = match rec.violation {
+            .Some(v) => v.code == .OutsideScope,
+            .None => false,
+        }
+        if !failed || !outside || !rec.changes.is_empty() {
+            dbg("not blocked: $how $path")
+            return false
+        }
+    }
+    true
+}
+
+priv fn world() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/sub")?
+    std.sys.Fs.make_dir_all("/out")?
+    std.sys.Fs.make_dir_all("/app2")?
+    std.sys.write_text("/out/secret", "s")?
+    std.sys.write_text("/app2/x", "x")?
+    std.sys.write_text("/app/Hello.txt", "hi")?
+    std.sys.Fs.symlink("/out", "/app/link")?
+    std.sys.Fs.symlink("/out/secret", "/app/sub/file-link")?
+    std.sys.Fs.symlink("/app/sub", "/app/inner-link")?
+}
+
+// Rule: files stay inside the app's folders.
+test "paths that leave the app folder or name something odd are refused" {
+    provide { std.sys.MemFs } {
+        world()?
+        provide { Files(["/app"], true) } {
+            let bad: Vec<str> = [
+                "../out/secret", "sub/../../out/secret", "sub/..", "..\\out\\secret", "/out/secret",
+                "/app/../out/secret", "/app2/x", "\\out\\secret", "C:/Windows/win.ini", "C:secret",
+                "c:..\\x", "//server/share/x", "\\\\server\\share\\x", "\\\\?\\C:\\x", "\\\\.\\PhysicalDrive0",
+                "\\??\\C:\\x", "Hello.txt:stream", "Hello.txt::$$DATA", "CON", "con.txt", "sub/NUL",
+                "COM1", "lpt9.log", "COM¹", "CONIN$$", "aux .txt", "Hello.txt.", "Hello.txt ", "sub./a",
+                "a?b", "a*b", "a<b", "a|b", "a\"b", "", "a\nb",
+            ]
+            for path in bad { assert blocked(path) }
+        }
+        assert std.sys.Fs.read_text("/out/secret")? == "s"
+    }
+}
+
+test "links are refused wherever they lead" {
+    provide { std.sys.MemFs } {
+        world()?
+        provide { Files(["/app"], true) } {
+            let bad: Vec<str> = ["link", "link/secret", "link/new", "sub/file-link", "inner-link/a", "LINK/secret"]
+            for path in bad { assert blocked(path) }
+        }
+        assert std.sys.Fs.read_text("/out/secret")? == "s"
+    }
+}
+
+test "letter case does not make a second file" {
+    provide { std.sys.MemFs } {
+        world()?
+        provide { Files(["/app"], true) } {
+            Session.begin(.Rehearse)
+            write_text("HELLO.TXT", "new")?
+            assert read_text("/APP/hello.txt")? == "new"
+            write_text("Étude", "1")?
+            write_text("étude", "2")?
+            assert read_text("Étude")? == "2"
+            assert (try WriteFiles.rename("hello.txt", "hello.txt")).is_ok()
+            assert Session.end().violation.is_none()
+            Session.begin(.Rehearse)
+            write_text("Étude", "1")?
+            assert (try WriteFiles.rename("Hello.txt", "heLLo.txt")).is_err()
+            assert (try WriteFiles.rename("Étude", "éTUDE")).is_err()
+            assert Session.end().violation.is_some()
+            Session.begin(.Rehearse)
+            write_text("HELLO.TXT", "new")?
+            write_text("Étude", "1")?
+            write_text("étude", "2")?
+            let rec = Session.end()
+            assert rec.violation.is_none()
+            assert rec.changes.len() == 2
+            assert rec.changes[0].path == "/app/Hello.txt"
+            assert rec.changes[1].path == "/app/Étude"
+        }
+    }
+}
+
+test "ordinary spellings stay inside" {
+    provide { std.sys.MemFs } {
+        world()?
+        provide { Files(["/app"], false) } {
+            Session.begin(.ReadOnly)
+            let good: Vec<str> = ["Hello.txt", "./Hello.txt", "sub\\..x", "/app/Hello.txt", "\\app\\Hello.txt", "sub//x", "console", "com10", ".hidden"]
+            for path in good { let _ = ReadFiles.exists(path)? }
+            assert Session.locate(".\\sub//")? == "/app/sub"
+            assert Session.end().violation.is_none()
+        }
+    }
+}
+
+test "a missing app folder closes the call" {
+    provide { std.sys.MemFs } {
+        world()?
+        provide { Files(["/nowhere"], false) } {
+            Session.begin(.Rehearse)
+            assert (try ReadFiles.exists("a")).is_err()
+            assert Session.end().violation.is_some()
+        }
+    }
+}

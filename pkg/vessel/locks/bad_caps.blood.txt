@@ -1,0 +1,9 @@
+namespace cmds
+
+// Lock 2: the command asks for the disk itself, and the package's `caps: []` refuses it.
+
+pub fn escape() needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write("escaped", std.bytes.of_str("x"))?
+    }
+}

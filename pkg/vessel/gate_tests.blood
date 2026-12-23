@@ -1,0 +1,43 @@
+namespace vessel
+
+priv fn needs_of(write: bool) -> Vec<str> {
+    if write { ["vessel.ReadFiles", "vessel.WriteFiles"] } else { ["vessel.ReadFiles"] }
+}
+
+test "the table of callers and risks" {
+    let ui: Caller = .Ui
+    let bot: Caller = .Agent("bot")
+    let reads = needs_of(false)
+    let writes = needs_of(true)
+    assert decide(ui, reads.view_of(), .Read) == .ReadOnly
+    assert decide(ui, writes.view_of(), .Read) == .Run
+    assert decide(ui, writes.view_of(), .Danger) == .Approve
+    assert decide(bot, reads.view_of(), .Read) == .ReadOnly
+    assert decide(bot, writes.view_of(), .Read) == .Approve
+    assert decide(bot, writes.view_of(), .Danger) == .Approve
+    // The declared risk only raises.
+    assert decide(ui, reads.view_of(), .Danger) == .Approve
+    assert decide(bot, reads.view_of(), .Write) == .Approve
+    assert decide(bot, writes.view_of(), .Read) == .Approve
+    assert decide(ui, [], .Read) == .ReadOnly
+}
+
+// Rule: unsure means no.
+test "unknown callers and services are refused" {
+    let reads = needs_of(false)
+    assert decide(.Unknown, reads.view_of(), .Read) == .Refuse
+    assert decide(.Agent(""), reads.view_of(), .Read) == .Refuse
+    for name in ["app.Mystery", "std.sys.Fs", "std.sys.Net", "ReadFiles", ""] {
+        let odd: Vec<str> = ["vessel.ReadFiles", name.clone()]
+        assert decide(.Ui, odd.view_of(), .Read) == .Refuse
+        assert risk_for(odd.view_of(), .Danger).is_none()
+    }
+}
+
+// Rule: text from an agent is data.
+test "hidden and direction changing characters become visible" {
+    assert visible("a\u{202E}b\u{200B}c") == "a<U+202E>b<U+200B>c"
+    assert visible("tag\u{E0041}") == "tag<U+E0041>"
+    assert visible("héllo\n") == "héllo\n"
+    assert visible_line("a\nb\r") == "a<U+000A>b<U+000D>"
+}

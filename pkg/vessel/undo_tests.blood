@@ -1,0 +1,45 @@
+namespace vessel
+
+test "undo puts back what the last change did" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                assert (try server.undo()).is_err()
+                assert first(send(mut server, .Ui, "shuffle", "{}")).contains("\"ok\":true")
+                assert tree() != start()
+                let r = server.undo()?
+                assert tree() == start()
+                assert first(r).contains("vessel.changed")
+                assert (try server.undo()).is_err()
+            }
+        }
+    }
+}
+
+test "undo is refused if the files changed since" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let _ = send(mut server, .Ui, "shuffle", "{}")
+                put_disk("/app/a.txt", "mine")?
+                let before = tree()
+                let stale: bool = try {
+                    server.undo()?
+                    false
+                } catch {
+                    ApplyError { code, .. } => code == .Stale,
+                }
+                assert stale
+                assert tree() == before
+                // Once the file is as it was, undo works.
+                put_disk("/app/a.txt", "SECRET-BODY")?
+                server.undo()?
+                assert tree() == start()
+            }
+        }
+    }
+}

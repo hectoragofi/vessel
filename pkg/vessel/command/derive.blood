@@ -1,0 +1,289 @@
+// `@derive(vessel.Command)` and `@derive(vessel.Danger)`: `<name>_spec()` and `<name>_call(json)`.
+namespace vessel
+
+/// A function a page or an agent may call. Its risk comes from `needs`: nothing or only
+/// `vessel.ReadFiles` is `read`, anything else is `write`.
+@deriver(vessel.derive_command, outputs: ["fn {T}_spec", "fn {T}_call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
+pub trait Command {}
+
+/// A [[vessel.Command]] raised to `danger`.
+@deriver(vessel.derive_command, outputs: ["fn {T}_spec", "fn {T}_call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
+pub trait Danger {}
+
+priv struct Shape { schema: str, ts: str }
+
+priv fn int_shape(lo: str, hi: str) -> vessel.Shape {
+    Shape { schema: "{\"type\":\"integer\",\"minimum\":$lo,\"maximum\":$hi}", ts: "number" }
+}
+
+priv fn simple(schema: str, ts: str) -> vessel.Shape {
+    Shape { schema: "{\"type\":\"$schema\"}", ts: ts.clone() }
+}
+
+priv fn scalar_shape(k: std.meta.Scalar) -> vessel.Shape {
+    match k {
+        std.meta.Scalar.U8 => int_shape("0", "255"),
+        std.meta.Scalar.U16 => int_shape("0", "65535"),
+        std.meta.Scalar.U32 => int_shape("0", "4294967295"),
+        std.meta.Scalar.U64 => int_shape("0", "9007199254740991"),
+        std.meta.Scalar.I8 => int_shape("-128", "127"),
+        std.meta.Scalar.I16 => int_shape("-32768", "32767"),
+        std.meta.Scalar.I32 => int_shape("-2147483648", "2147483647"),
+        std.meta.Scalar.I64 => int_shape("-9007199254740991", "9007199254740991"),
+        std.meta.Scalar.F32 | std.meta.Scalar.F64 | std.meta.Scalar.F16 => simple("number", "number"),
+        std.meta.Scalar.Bool => simple("boolean", "boolean"),
+    }
+}
+
+priv fn object_shape(s: std.meta.Schema, fields: Vec<std.meta.Field>, args: Vec<std.meta.Ty>, depth: u64) -> vessel.Shape fails { std.meta.Refused } {
+    let props: str = ""
+    let ts: str = ""
+    for i in 0..fields.len() {
+        let f: std.meta.Field = fields[i]
+        let inner: vessel.Shape = json_shape(s, f.ty, depth + 1)?
+        if i > 0 {
+            props.push(",")
+            ts.push("; ")
+        }
+        props.push("\"${f.name}\":${inner.schema}")
+        ts.push("${f.name}: ${inner.ts}")
+    }
+    Shape { schema: "{\"type\":\"object\",\"properties\":{$props}}", ts: if fields.len() == 0 { "Record<string, never>" } else { "{ $ts }" } }
+}
+
+priv fn json_shape(s: std.meta.Schema, t: std.meta.Ty, depth: u64) -> vessel.Shape fails { std.meta.Refused } {
+    if depth > 16 { fail std.meta.Refused { field: "", reason: "type is recursive or too deep" } }
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Unit => simple("null", "null"),
+        std.meta.TyNode.Bool => simple("boolean", "boolean"),
+        std.meta.TyNode.Str => simple("string", "string"),
+        std.meta.TyNode.Scalar { kind } => scalar_shape(kind),
+        std.meta.TyNode.Named { def, args } => {
+            let info: std.meta.DefInfo = std.meta.def_info(s, def)
+            if info.path == "std.Option" || info.generic_path == "std.Option" {
+                let a: std.meta.Ty = if args.len() > 0 { args[0] } else { info.type_args[0] }
+                let inner: vessel.Shape = json_shape(s, a, depth + 1)?
+                return Shape { schema: "{\"anyOf\":[${inner.schema},{\"type\":\"null\"}]}", ts: "${inner.ts} | null" }
+            }
+            if info.path == "std.Vec" || info.generic_path == "std.Vec" {
+                let a: std.meta.Ty = if args.len() > 0 { args[0] } else { info.type_args[0] }
+                let inner: vessel.Shape = json_shape(s, a, depth + 1)?
+                return Shape { schema: "{\"type\":\"array\",\"items\":${inner.schema}}", ts: "(${inner.ts})[]" }
+            }
+            match info.shape {
+                std.meta.DefShape.Struct { fields, .. } => object_shape(s, fields, args, depth)?,
+                std.meta.DefShape.Enum { variants, .. } => {
+                    let units: str = ""
+                    let alts: str = ""
+                    let ts: str = ""
+                    let data: bool = false
+                    for i in 0..variants.len() {
+                        let v: std.meta.Variant = variants[i]
+                        if i > 0 { ts.push(" | ") }
+                        if v.fields.len() == 0 {
+                            if units.len() > 0 { units.push(",") }
+                            units.push("\"${v.name}\"")
+                            ts.push("\"${v.name}\"")
+                        } else {
+                            data = true
+                            let body: vessel.Shape = object_shape(s, v.fields, args, depth)?
+                            alts.push(",{\"type\":\"object\",\"properties\":{\"${v.name}\":${body.schema}}}")
+                            ts.push("{ ${v.name}: ${body.ts} }")
+                        }
+                    }
+                    let unit_schema: str = "{\"enum\":[$units]}"
+                    Shape { schema: if data { "{\"anyOf\":[$unit_schema$alts]}" } else { unit_schema }, ts }
+                },
+                _ => fail std.meta.Refused { field: info.path.clone(), reason: "type has no JSON shape" },
+            }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "type has no JSON shape" },
+    }
+}
+
+/// Every service a command may name. Each is matched by its definition, never by its text.
+priv fn allowed_services(s: std.meta.Schema) -> Vec<std.meta.Def> fails { std.meta.Refused } {
+    [std.meta.declared_use(s, "vessel.ReadFiles")?, std.meta.declared_use(s, "vessel.WriteFiles")?]
+}
+
+priv fn refusal(path: str) -> str {
+    let instead: str = if path.starts_with("std.sys.Fs") {
+        "use vessel.ReadFiles to read and vessel.WriteFiles to change files"
+    } else {
+        "a command may name only vessel.ReadFiles and vessel.WriteFiles, each written out (no bundles)"
+    }
+    "`$path` is not a Vessel service: $instead"
+}
+
+/// The services in `needs`, refused unless each one is on the list.
+priv fn services_of(s: std.meta.Schema, sig: std.meta.FnSig) -> str fails { std.meta.Refused } {
+    let allowed: Vec<std.meta.Def> = allowed_services(s)?
+    let out: str = ""
+    for d in sig.needs {
+        let path: str = std.meta.def_info(s, d).path
+        let known: bool = false
+        for a in allowed {
+            if a.id == d.id { known = true }
+        }
+        if !known { fail std.meta.Refused { field: "needs", reason: refusal(path) } }
+        out.push("$path;")
+    }
+    out
+}
+
+/// 0 read, 1 write, 2 danger. Nothing or only `vessel.ReadFiles` reads; `vessel.Danger` raises.
+priv fn command_risk(s: std.meta.Schema, sig: std.meta.FnSig) -> u64 fails { std.meta.Refused } {
+    if std.meta.def_info(s, s.trait_def).path == "vessel.Danger" { return 2 }
+    let read: std.meta.Def = std.meta.declared_use(s, "vessel.ReadFiles")?
+    for d in sig.needs {
+        if d.id != read.id { return 1 }
+    }
+    0
+}
+
+/// The call that turns one declared failure into a reply. A failure struct's `code:
+/// vessel.ErrorCode` and `message: str` are used when it has them; otherwise the reply is `failed`
+/// and the message lists the fields.
+priv fn failure_arm(mut b: std.meta.Builder, s: std.meta.Schema, d: std.meta.Def) -> std.meta.MatchArm fails { std.meta.Refused } {
+    let info: std.meta.DefInfo = std.meta.def_info(s, d)
+    let path: str = info.path.clone()
+    let code_def: std.meta.Def = std.meta.declared_use(s, "vessel.ErrorCode")?
+    let pats: Vec<std.meta.PatField> = []
+    match info.shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let code_field: str = ""
+            let message_field: str = ""
+            for f in fields {
+                if f.private { continue }
+                let node: std.meta.TyNode = std.meta.ty_node(s, f.ty)
+                if f.name == "code" {
+                    if node is std.meta.TyNode.Named { def, .. } && def.id == code_def.id { code_field = f.name.clone() }
+                }
+                if f.name == "message" && node is std.meta.TyNode.Str { message_field = f.name.clone() }
+            }
+            let message: std.meta.Expr = std.meta.str_lit(mut b, path)
+            for f in fields {
+                if f.private { continue }
+                let used: bool = f.name == code_field || f.name == message_field
+                if !used && !message_field.is_empty() { continue }
+                let bound: str = "f_${f.name}"
+                let bind: std.meta.Pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: bound.clone() })
+                pats.push(std.meta.PatField { name: f.name.clone(), pat: bind })
+                if !used {
+                    let value: std.meta.Expr = std.meta.local(mut b, bound)
+                    let label: str = f.name.clone()
+                    message = quote { vessel.failure_field($message, $label, $value) }
+                }
+            }
+            let code: std.meta.Expr = if code_field.is_empty() {
+                quote { vessel.ErrorCode.Failed }
+            } else {
+                std.meta.local(mut b, "f_code")
+            }
+            if !message_field.is_empty() { message = std.meta.local(mut b, "f_message") }
+            let pat: std.meta.Pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: d, fields: pats })
+            std.meta.arm(mut b, pat, quote { vessel.reply_failed($code, $message) })
+        },
+        _ => fail std.meta.Refused { field: "fails", reason: "`$path` is not a struct; a command's failures must be structs" },
+    }
+}
+
+@budget(max_steps: 8000000)
+pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Fn { sig, .. } => try {
+            command_plan(s, sig)?
+        } catch {
+            std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field: field.clone(), reason: reason.clone() },
+        },
+        _ => std.meta.DerivePlan.Refuse { field: "", reason: "only a plain function can be a command" },
+    }
+}
+
+priv fn command_plan(s: std.meta.Schema, sig: std.meta.FnSig) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b: std.meta.Builder = std.meta.builder(s)
+    // Services first: a bundle or a `std` service gets this message and nothing else.
+    let services: str = services_of(s, sig)?
+    let props: str = ""
+    let targs: str = ""
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        if !std.meta.is_read(p.convention) {
+            fail std.meta.Refused { field: p.name.clone(), reason: "a command's parameters are read, not `mut` or `move`" }
+        }
+        let sh: vessel.Shape = json_shape(s, p.ty, 0)?
+        if i > 0 {
+            props.push(",")
+            targs.push("; ")
+        }
+        props.push("\"${p.name}\":${sh.schema}")
+        targs.push("${p.name}: ${sh.ts}")
+    }
+    let args_schema: str = "{\"type\":\"object\",\"properties\":{$props}}"
+    let ts_args: str = if sig.params.len() == 0 { "Record<string, never>" } else { "{ $targs }" }
+    let res: vessel.Shape = json_shape(s, sig.return_type, 0)?
+    let result_schema: str = res.schema.clone()
+    let ts_value: str = res.ts.clone()
+    let name: str = std.meta.def_info(s, s.target).path
+    let short: str = sig.name.clone()
+
+    // <name>_spec(): pure, so listing commands needs no services.
+    let level: u64 = command_risk(s, sig)?
+    let risk: std.meta.Expr = if level == 2 {
+        quote { vessel.Risk.Danger }
+    } else if level == 1 {
+        quote { vessel.Risk.Write }
+    } else {
+        quote { vessel.Risk.Read }
+    }
+    let spec_body: std.meta.Expr = quote { vessel.make_spec($name, $services, $risk, $args_schema, $result_schema, $ts_args, $ts_value) }
+    let spec_ty: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "vessel.Spec")?)
+    let reply_ty: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "vessel.Reply")?)
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+
+    // <name>_call(json): decode, call, encode; needs exactly what the target needs.
+    let json: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let value_ty: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    let steps: Vec<std.meta.Step> = [
+        std.meta.Step.Let { name: "g_args", ty: value_ty, value: quote { vessel.read_args($json, $args_schema)? } },
+    ]
+    let cargs: Vec<std.meta.CallArg> = []
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        let pname: str = p.name.clone()
+        let local: str = "a_${pname}"
+        let src: std.meta.Expr = std.meta.local(mut b, "g_args")
+        let value: std.meta.Expr = quote { vessel.read_arg($src, $pname)? }
+        steps.push(std.meta.Step.Let { name: local.clone(), ty: p.ty, value })
+        cargs.push(std.meta.read_arg(std.meta.local(mut b, local)))
+    }
+    let target: std.meta.Def = s.target
+    let called: std.meta.Expr = quote { $target(..$cargs) }
+    let call: std.meta.Expr = if sig.fails.len() > 0 { quote { $called? } } else { called }
+    let encoded: std.meta.Expr = if std.meta.ty_node(s, sig.return_type) is std.meta.TyNode.Unit {
+        let done: std.meta.Expr = quote { vessel.reply_ok("null", $result_schema) }
+        std.meta.seq(mut b, [std.meta.Step.Do { expr: call }], done)
+    } else {
+        quote { vessel.reply_ok(std.json.encode($call), $result_schema) }
+    }
+    let guarded: std.meta.Expr = if sig.fails.len() > 0 {
+        let arms: Vec<std.meta.MatchArm> = []
+        for d in sig.fails { arms.push(failure_arm(mut b, s, d)?) }
+        std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: encoded, arms, pass_on: false })
+    } else {
+        encoded
+    }
+    let body: std.meta.Expr = std.meta.seq(mut b, steps, guarded)
+    let outer: std.meta.Expr = quote {
+        try { $body } catch { vessel.Mismatch { message } => vessel.reply_bad_args(message) }
+    }
+    let needs: Vec<std.meta.Ty> = []
+    for d in sig.needs { needs.push(std.meta.named_ty(mut b, d)) }
+    let params: Vec<std.meta.ParamSig> = [
+        std.meta.ParamSig { name: "json", ty: str_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+    ]
+    std.meta.items(b, [
+        std.meta.Item.Fn { name: "${short}_spec", params: [], return_type: spec_ty, needs: [], overflow: std.meta.OverflowMode.Default, body: spec_body },
+        std.meta.Item.Fn { name: "${short}_call", params, return_type: reply_ty, needs, overflow: std.meta.OverflowMode.Default, body: outer },
+    ])
+}

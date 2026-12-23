@@ -1,0 +1,56 @@
+namespace vessel
+
+/// A file operation that failed. `code` is the protocol code the caller sees.
+pub struct FileError {
+    pub code: ErrorCode = .Failed
+    pub message: str
+}
+
+pub struct FileEntry {
+    pub name: str
+    pub is_dir: bool
+}
+
+pub struct FileInfo {
+    pub is_dir: bool
+    pub size: u64
+    /// Nanoseconds since 1970. 0 for a change that hasn't been applied.
+    pub modified_ns: i64
+}
+
+/// Reading inside the app's folder. Paths are relative to it, with `/`.
+pub service ReadFiles {
+    fn read(path: str) -> Vec<u8> fails { FileError };
+    /// Sorted by name.
+    fn list(dir: str) -> Vec<FileEntry> fails { FileError };
+    fn exists(path: str) -> bool fails { FileError };
+    fn info(path: str) -> FileInfo fails { FileError };
+    /// [[vessel.hash_bytes]] of a file: what a `base_hash` argument is compared with.
+    fn hash(path: str) -> str fails { FileError };
+}
+
+/// Changing files inside the app's folder.
+pub service WriteFiles {
+    /// Creates or replaces a file. The folder it goes in has to exist.
+    fn write(path: str, bytes: Vec<u8>) fails { FileError };
+    /// Removes a file or an empty folder.
+    fn remove(path: str) fails { FileError };
+    /// Moves a file or folder, replacing a file that is at `to`.
+    fn rename(from: str, to: str) fails { FileError };
+    /// Makes a folder and every missing one above it.
+    fn make_dir(path: str) fails { FileError };
+}
+
+/// A file as text.
+pub fn read_text(path: str) -> str needs { ReadFiles } fails { FileError } {
+    let bytes = ReadFiles.read(path)?
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail FileError { message: "not text: $path" },
+    }
+}
+
+pub fn write_text(path: str, text: str) needs { WriteFiles } fails { FileError } {
+    WriteFiles.write(path, std.bytes.of_str(text))?
+}

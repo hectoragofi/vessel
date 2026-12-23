@@ -1,0 +1,493 @@
+namespace vessel
+
+/// Most bytes one call may hold in memory as recorded changes.
+pub const MAX_RECORDED: u64 = 67_108_864
+/// A path that only exists inside [[vessel.Files]]. See [[vessel.App]].
+pub const PROBE: str = "vessel:probe"
+
+/// What [[vessel.Files]] does during a call.
+@derive(std.Eq, Copy)
+pub enum Mode {
+    /// Refuse everything. The state between calls.
+    Closed
+    /// Commands that only need `vessel.ReadFiles`.
+    ReadOnly
+    /// Keep every change in memory and record it.
+    Rehearse
+}
+
+/// What stands at a path.
+@derive(std.Eq)
+pub enum Entry {
+    Absent
+    Dir
+    File { bytes: Vec<u8> }
+}
+
+/// One path that a command changed.
+pub struct Change {
+    pub path: str
+    pub before: Entry
+    pub after: Entry
+}
+
+/// A rename the command made, for showing.
+pub struct Moved {
+    pub from: str
+    pub to: str
+}
+
+/// Why a call must be thrown away whatever the command returned.
+pub struct Violation {
+    pub code: ErrorCode
+    pub message: str
+}
+
+pub struct Recording {
+    pub changes: Vec<Change>
+    pub moves: Vec<Moved>
+    pub violation: Option<Violation>
+    /// The app's commands proved they run on this sandbox.
+    pub wired: bool
+}
+
+priv struct Box_ {
+    mode: Mode = .Closed
+    roots: Vec<str>
+    insensitive: bool
+    /// Set once the roots have been resolved.
+    ready: bool = false
+    nodes: Map<str, Change>
+    moves: Vec<Moved>
+    violation: Option<Violation> = .None
+    wired: bool = false
+    held: u64 = 0
+}
+
+priv fn new_box(move roots: Vec<str>, insensitive: bool) -> std.sync.Shared<std.sync.Mutex<Box_>> {
+    std.sync.Shared.new_mutex<Box_>(Box_ { roots: move roots, insensitive, nodes: Map.new(), moves: [] })
+}
+
+/// Records why the call is refused and answers the error the command sees.
+priv fn refuse(mut s: Box_, code: ErrorCode, message: str, path: str) -> std.sys.IoError {
+    if s.violation.is_none() {
+        s.violation = .Some(Violation { code, message: "$message: $path" })
+    }
+    std.sys.io(std.sys.IoKind.Denied, path)
+}
+
+priv fn not_found(path: str) -> std.sys.IoError { std.sys.io(std.sys.IoKind.NotFound, path) }
+
+priv fn key_of(s: Box_, path: str) -> str {
+    if s.insensitive { fold(path) } else { path.clone() }
+}
+
+/// Each character's upper case as a number, so names a case-insensitive disk treats as one
+/// name give one key. Only compared, never shown.
+priv fn fold(path: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < path.len() {
+        let d = std.text.decode_char(path, at)
+        let upper: u32 = std.text.upper_char(d.c)
+        if upper == '/' { out.push("/") } else { out.push("$upper;") }
+        at += d.len
+    }
+    out
+}
+
+priv fn parent_of(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { cut = i }
+    }
+    path[0..cut].clone()
+}
+
+priv fn leaf_of(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { cut = i + 1 }
+    }
+    path[cut..path.len()].clone()
+}
+
+/// What the real disk holds at `path`, links refused.
+priv fn disk_kind(mut s: Box_, path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind is .File | .Dir { return st.kind }
+    fail refuse(mut s, .OutsideScope, "links and special files are not allowed", path)
+}
+
+priv fn disk_entry(mut s: Box_, path: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .Absent }
+    let kind = disk_kind(mut s, path)?
+    if kind is .Dir { return .Dir }
+    .File(std.sys.Fs.read(path)?)
+}
+
+priv fn is_absent(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = key_of(s, path)
+    if s.nodes.get_view(k) is .Some(c) { return c.after is .Absent }
+    !std.sys.Fs.exists(path)?
+}
+
+priv fn is_dir(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = key_of(s, path)
+    if s.nodes.get_view(k) is .Some(c) { return c.after is .Dir }
+    if !std.sys.Fs.exists(path)? { return false }
+    disk_kind(mut s, path)? is .Dir
+}
+
+priv fn sb_read(mut s: Box_, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = key_of(s, path)
+    if s.nodes.get_view(k) is .Some(c) {
+        return match c.after {
+            .File(bytes) => bytes.clone(),
+            .Dir => fail std.sys.io(std.sys.IoKind.IsDir, path),
+            .Absent => fail not_found(path),
+        }
+    }
+    if !std.sys.Fs.exists(path)? { fail not_found(path) }
+    if disk_kind(mut s, path)? is .Dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
+    std.sys.Fs.read(path)?
+}
+
+priv fn sb_info(mut s: Box_, path: str) -> FileInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = key_of(s, path)
+    if s.nodes.get_view(k) is .Some(c) {
+        return match c.after {
+            .File(bytes) => FileInfo { is_dir: false, size: bytes.len(), modified_ns: 0 },
+            .Dir => FileInfo { is_dir: true, size: 0, modified_ns: 0 },
+            .Absent => fail not_found(path),
+        }
+    }
+    if !std.sys.Fs.exists(path)? { fail not_found(path) }
+    let is_folder: bool = disk_kind(mut s, path)? is .Dir
+    let st = std.sys.Fs.stat(path)?
+    FileInfo { is_dir: is_folder, size: if is_folder { 0 } else { st.len }, modified_ns: st.modified.ns }
+}
+
+priv fn sb_list(mut s: Box_, dir: str) -> Vec<FileEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_absent(mut s, dir)? { fail not_found(dir) }
+    if !is_dir(mut s, dir)? { fail std.sys.io(std.sys.IoKind.NotDir, dir) }
+    let want = key_of(s, dir)
+    let found: Map<str, FileEntry> = Map.new()
+    let on_disk: bool = match s.nodes.get_view(want) {
+        .Some(c) => c.before is .Dir,
+        .None => true,
+    }
+    if on_disk {
+        for e in std.sys.Fs.list(dir)? {
+            let k = key_of(s, "$dir/${e.name}")
+            found.insert(k, FileEntry { name: e.name.clone(), is_dir: e.kind is .Dir })
+        }
+    }
+    let keys: Vec<str> = s.nodes.keys_view().to_vec()
+    for k in keys {
+        if s.nodes.get_view(k) is .Some(c) {
+            if key_of(s, parent_of(c.path)) != want { continue }
+            if c.after is .Absent {
+                let _ = found.remove(k)
+            } else {
+                found.insert(k.clone(), FileEntry { name: leaf_of(c.path), is_dir: c.after is .Dir })
+            }
+        }
+    }
+    let out: Vec<FileEntry> = []
+    let names: Vec<str> = found.keys_view().to_vec()
+    for k in names {
+        if found.remove(k) is .Some(e) { out.push(move e) }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn must_write(mut s: Box_, path: str) fails { std.sys.IoError } {
+    if s.mode != .Rehearse {
+        fail refuse(mut s, .Denied, "this call may not write", path)
+    }
+    for root in s.roots {
+        if key_of(s, root) == key_of(s, path) {
+            fail refuse(mut s, .Denied, "the app folder itself can't be changed", path)
+        }
+    }
+}
+
+priv fn bytes_of(e: Entry) -> u64 {
+    match e {
+        .File(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// Records that `path` now holds `after`.
+priv fn put(mut s: Box_, path: str, move after: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = key_of(s, path)
+    let name: str = path.clone()
+    let before: Entry = .Absent
+    if s.nodes.get_view(k) is .Some(c) {
+        name = c.path.clone()
+        before = c.before.clone()
+    } else {
+        before = disk_entry(mut s, path)?
+        s.held += bytes_of(before)
+    }
+    s.held += bytes_of(after)
+    if s.held > MAX_RECORDED {
+        fail refuse(mut s, .Failed, "the call changes too much data to record", path)
+    }
+    s.nodes.insert(k, Change { path: name, before: move before, after: move after })
+}
+
+priv fn need_parent(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_of(path)
+    if is_absent(mut s, parent)? { fail not_found(path) }
+    if !is_dir(mut s, parent)? { fail std.sys.io(std.sys.IoKind.NotDir, path) }
+}
+
+priv fn sb_write(mut s: Box_, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    must_write(mut s, path)?
+    need_parent(mut s, path)?
+    if !is_absent(mut s, path)? && is_dir(mut s, path)? { fail std.sys.io(std.sys.IoKind.IsDir, path) }
+    put(mut s, path, .File(move bytes))?
+}
+
+priv fn sb_make_dir_all(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.mode != .Rehearse {
+        fail refuse(mut s, .Denied, "this call may not write", path)
+    }
+    let missing: Vec<str> = []
+    let at: str = path.clone()
+    while is_absent(mut s, at)? {
+        missing.push(at.clone())
+        at = parent_of(at)
+        if at.is_empty() { break }
+    }
+    if !at.is_empty() && !is_dir(mut s, at)? { fail std.sys.io(std.sys.IoKind.Exists, path) }
+    for i in 0..missing.len() {
+        let dir = missing[missing.len() - 1 - i].clone()
+        must_write(mut s, dir)?
+        put(mut s, dir, .Dir)?
+    }
+}
+
+priv fn sb_remove(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    must_write(mut s, path)?
+    if is_absent(mut s, path)? { fail not_found(path) }
+    if is_dir(mut s, path)? && !sb_list(mut s, path)?.is_empty() {
+        fail std.sys.io(std.sys.IoKind.NotEmpty, path)
+    }
+    put(mut s, path, .Absent)?
+}
+
+priv fn sb_rename(mut s: Box_, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    must_write(mut s, from)?
+    must_write(mut s, to)?
+    if is_absent(mut s, from)? { fail not_found(from) }
+    if from == to { return }
+    let fk = key_of(s, from)
+    let tk = key_of(s, to)
+    if tk.starts_with("$fk/") { fail std.sys.io(std.sys.IoKind.Invalid, to) }
+    need_parent(mut s, to)?
+    let free: bool = is_absent(mut s, to)?
+    if is_dir(mut s, from)? {
+        if !free { fail std.sys.io(std.sys.IoKind.Exists, to) }
+        put(mut s, to, .Dir)?
+        for e in sb_list(mut s, from)? {
+            sb_rename(mut s, "$from/${e.name}", "$to/${e.name}")?
+        }
+        put(mut s, from, .Absent)?
+    } else {
+        if !free && is_dir(mut s, to)? { fail std.sys.io(std.sys.IoKind.IsDir, to) }
+        let bytes = sb_read(mut s, from)?
+        put(mut s, to, .File(move bytes))?
+        put(mut s, from, .Absent)?
+        s.moves.push(Moved { from: from.clone(), to: to.clone() })
+    }
+}
+
+priv fn sb_take(mut s: Box_) -> Recording {
+    let changes: Vec<Change> = []
+    let keys: Vec<str> = s.nodes.keys_view().to_vec()
+    for k in keys {
+        if s.nodes.remove(k) is .Some(c) {
+            if c.before != c.after { changes.push(move c) }
+        }
+    }
+    changes.sort_by { a, b => a.path.cmp(b.path) }
+    let moves = std.mem.replace(mut s.moves, [])
+    let violation = std.mem.replace(mut s.violation, .None)
+    let wired = s.wired
+    s.wired = false
+    s.held = 0
+    s.mode = .Closed
+    Recording { changes: move changes, moves: move moves, violation: move violation, wired }
+}
+
+/// Controls [[vessel.Files]]. Only the core uses it.
+pub service Session {
+    /// Starts a call with an empty overlay.
+    fn begin(mode: Mode);
+    /// Ends the call, closes the files and hands over what was recorded.
+    fn end() -> Recording;
+    /// The canonical spelling of a path, if it is inside the app's folders.
+    fn locate(path: str) -> str fails { std.sys.IoError };
+    /// A canonical path as written from the app's folder, for events and the log.
+    fn relative(path: str) -> str;
+}
+
+/// The app's files for one command at a time. `roots[0]` is the folder relative paths start in,
+/// and nothing outside `roots` can be reached. Reads fall through to the `std.sys.Fs` underneath;
+/// writes stay in memory until the core applies them. Over `std.sys.MemFs` it is all in memory.
+pub layer Files(move roots: Vec<str>, insensitive: bool): ReadFiles, WriteFiles, Session needs { std.sys.Fs } {
+    let st: std.sync.Shared<std.sync.Mutex<Box_>> = new_box(move roots, insensitive)
+
+    fn begin(mode: Mode) {
+        std.sync.Shared.with_mutex<Box_, ()>(st) { mut s =>
+            let _ = sb_take(mut s)
+            s.mode = mode
+            open_roots(mut s)
+        }
+    }
+    fn end() -> Recording {
+        std.sync.Shared.with_mutex<Box_, Recording>(st) { mut s => sb_take(mut s) }
+    }
+    fn locate(path: str) -> str fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Box_, str>(st) { mut s => locate(mut s, path)? }
+    }
+    fn relative(path: str) -> str {
+        std.sync.Shared.with_mutex<Box_, str>(st) { mut s => below_root(s, path) }
+    }
+
+    fn read(path: str) -> Vec<u8> fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, Vec<u8>>(st) { mut s => do_read(mut s, path)? }
+    }
+    fn hash(path: str) -> str fails { FileError } {
+        let bytes = std.sync.Shared.with_mutex<Box_, Vec<u8>>(st) { mut s => do_read(mut s, path)? }
+        hash_bytes(bytes.view_of())
+    }
+    fn list(dir: str) -> Vec<FileEntry> fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, Vec<FileEntry>>(st) { mut s => do_list(mut s, dir)? }
+    }
+    fn info(path: str) -> FileInfo fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, FileInfo>(st) { mut s => do_info(mut s, path)? }
+    }
+    fn exists(path: str) -> bool fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, bool>(st) { mut s => do_exists(mut s, path)? }
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, ()>(st) { mut s => do_write(mut s, path, bytes.clone())? }
+    }
+    fn remove(path: str) fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, ()>(st) { mut s => do_remove(mut s, path)? }
+    }
+    fn rename(from: str, to: str) fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, ()>(st) { mut s => do_rename(mut s, from, to)? }
+    }
+    fn make_dir(path: str) fails { FileError } {
+        std.sync.Shared.with_mutex<Box_, ()>(st) { mut s => do_make_dir(mut s, path)? }
+    }
+}
+
+/// What the command is told. A refusal keeps its own code.
+priv fn file_error(s: Box_, e: std.sys.IoError) -> FileError {
+    if e.kind is .Denied {
+        if s.violation is .Some(v) { return FileError { code: v.code, message: v.message.clone() } }
+    }
+    if e.kind is .NotFound { return FileError { code: .NotFound, message: "no such file: ${e.path}" } }
+    FileError { message: "${e}" }
+}
+
+priv fn open_call(mut s: Box_, path: str) fails { std.sys.IoError } {
+    if s.mode == .Closed { fail refuse(mut s, .Denied, "no call is running", path) }
+}
+
+priv fn read_at_path(mut s: Box_, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    let p = locate(mut s, path)?
+    sb_read(mut s, p)?
+}
+
+priv fn do_read(mut s: Box_, path: str) -> Vec<u8> needs { std.sys.Fs } fails { FileError } {
+    try { read_at_path(mut s, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn list_at_path(mut s: Box_, dir: str) -> Vec<FileEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, dir)?
+    let p = locate(mut s, if dir.is_empty() { "." } else { dir })?
+    sb_list(mut s, p)?
+}
+
+priv fn do_list(mut s: Box_, dir: str) -> Vec<FileEntry> needs { std.sys.Fs } fails { FileError } {
+    try { list_at_path(mut s, dir)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn info_at_path(mut s: Box_, path: str) -> FileInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    let p = locate(mut s, path)?
+    sb_info(mut s, p)?
+}
+
+priv fn do_info(mut s: Box_, path: str) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+    try { info_at_path(mut s, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn exists_at_path(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    if path == PROBE {
+        s.wired = true
+        return true
+    }
+    let p = locate(mut s, path)?
+    !is_absent(mut s, p)?
+}
+
+priv fn do_exists(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { FileError } {
+    try { exists_at_path(mut s, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn write_at_path(mut s: Box_, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    let p = locate(mut s, path)?
+    sb_write(mut s, p, move bytes)?
+}
+
+priv fn do_write(mut s: Box_, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { FileError } {
+    try { write_at_path(mut s, path, move bytes)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn remove_at_path(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    let p = locate(mut s, path)?
+    sb_remove(mut s, p)?
+}
+
+priv fn do_remove(mut s: Box_, path: str) needs { std.sys.Fs } fails { FileError } {
+    try { remove_at_path(mut s, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn rename_at_path(mut s: Box_, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, from)?
+    let f = locate(mut s, from)?
+    let t = locate(mut s, to)?
+    // One file under two spellings: doing nothing would look like success.
+    if f == t && leaf_of(from.replace("\\", "/")) != leaf_of(to.replace("\\", "/")) {
+        fail refuse(mut s, .Denied, "a rename that only changes letter case is not supported", t)
+    }
+    sb_rename(mut s, f, t)?
+}
+
+priv fn do_rename(mut s: Box_, from: str, to: str) needs { std.sys.Fs } fails { FileError } {
+    try { rename_at_path(mut s, from, to)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}
+
+priv fn make_dir_at_path(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_call(mut s, path)?
+    let p = locate(mut s, path)?
+    sb_make_dir_all(mut s, p)?
+}
+
+priv fn do_make_dir(mut s: Box_, path: str) needs { std.sys.Fs } fails { FileError } {
+    try { make_dir_at_path(mut s, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(s, std.sys.io(kind, at)) }
+}

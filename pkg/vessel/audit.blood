@@ -1,0 +1,71 @@
+namespace vessel
+
+priv fn kind_of(c: Change, moves: [Moved]) -> str {
+    for m in moves {
+        if m.from == c.path && c.after is .Absent { return "rename_from" }
+        if m.to == c.path && c.before is .Absent { return "rename_to" }
+    }
+    if c.before is .Absent { "create" } else if c.after is .Absent { "delete" } else { "edit" }
+}
+
+priv fn entry_hash(e: Entry) -> str {
+    match e {
+        .Absent => "",
+        .Dir => "dir",
+        .File(bytes) => hash_bytes(bytes.view_of()),
+    }
+}
+
+/// One line of the log: who, what, the decision and which paths with their hashes. Never file
+/// contents or arguments.
+priv fn audit_line(caller: str, command: str, decision: str, changes: [Change], moves: [Moved])
+    -> str needs { std.sys.Clock, Session } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"time\":")
+    push_json_str(mut out, std.time.format_rfc3339(std.sys.Clock.wall()))
+    out.push_str(",\"caller\":")
+    push_json_str(mut out, clip(caller))
+    out.push_str(",\"command\":")
+    push_json_str(mut out, clip(command))
+    out.push_str(",\"decision\":")
+    push_json_str(mut out, decision)
+    out.push_str(",\"changes\":[")
+    for i in 0..changes.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, Session.relative(changes[i].path))
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, kind_of(changes[i], moves))
+        out.push_str(",\"old\":")
+        push_json_str(mut out, entry_hash(changes[i].before))
+        out.push_str(",\"new\":")
+        push_json_str(mut out, entry_hash(changes[i].after))
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    finish(move out)
+}
+
+priv fn clip(s: str) -> str {
+    if s.len() <= 200 { return s.clone() }
+    s[0..s.floor_char_boundary(200)].clone()
+}
+
+/// Appends to the log. Call with the sandbox in `Host` mode. A log inside the app's folders, where
+/// commands could rewrite it, is refused.
+priv fn append(log: str, line: str) needs { std.sys.Fs, Session } fails { std.sys.IoError } {
+    let real: str = std.sys.Fs.resolve(log)?
+    if (try Session.locate(real)).is_ok() {
+        fail std.sys.io(std.sys.IoKind.Denied, "the audit log is inside the app's folder")
+    }
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Append)?
+    try {
+        std.sys.Fs.write_all(fd, line)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close(move fd)?
+            fail std.sys.io(kind, path)
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}

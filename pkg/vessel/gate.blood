@@ -1,0 +1,29 @@
+namespace vessel
+
+/// What the gate lets a call do.
+@derive(std.Eq, Copy)
+pub enum Decision {
+    /// Run on a file system that refuses writes.
+    ReadOnly
+    /// Rehearse, then apply at once.
+    Run
+    /// Rehearse, then ask the owner.
+    Approve
+    Refuse
+}
+
+/// Decides from the caller and the services the command needs. Anything it doesn't recognise is
+/// refused.
+pub fn decide(caller: Caller, services: [str], declared: Risk) -> Decision {
+    let ui: bool = match caller {
+        .Ui => true,
+        .Agent(name) => if name.is_empty() { return .Refuse } else { false },
+        .Unknown => return .Refuse,
+    }
+    let .Some(risk) = risk_for(services, declared) else { return .Refuse }
+    match risk {
+        .Read => .ReadOnly,
+        .Write => if ui { .Run } else { .Approve },
+        .Danger => .Approve,
+    }
+}

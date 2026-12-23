@@ -1,0 +1,73 @@
+namespace vessel
+
+// A model of the approval queue, walked exhaustively with `pkg/verify`. It checks the rules, not
+// the code: `property_tests.blood` drives the real server against the same rules.
+
+@derive(std.Eq, std.Hash)
+priv struct Queue {
+    /// Still waiting to be answered.
+    pending: bool = true
+    /// Minutes since it was made, up to 12.
+    age: u64 = 0
+    said_yes: bool = false
+    applied: u64 = 0
+}
+
+@derive(std.Show)
+priv enum Act {
+    Wait
+    Yes
+    No
+    Expire
+}
+
+priv struct Rules {
+    /// The bug to catch: an approval left in the queue after use.
+    reuse: bool
+}
+
+impl verify.Model<Queue, Act> for Rules {
+    fn init(_m: Rules, mut out: Vec<Queue>) { out.push(Queue {}) }
+    fn actions(_m: Rules, _s: Queue, mut out: Vec<Act>) {
+        out.push(.Wait)
+        out.push(.Yes)
+        out.push(.No)
+        out.push(.Expire)
+    }
+    fn step(m: Rules, s: Queue, a: Act) -> Option<Queue> {
+        let next = s.clone()
+        match a {
+            .Wait => {
+                if s.age >= 12 { return .None }
+                next.age += 1
+            }
+            .Yes => {
+                if !s.pending { return .None }
+                next.pending = m.reuse
+                if s.age < 10 {
+                    next.said_yes = true
+                    next.applied = if s.applied < 2 { s.applied + 1 } else { 2 }
+                }
+            }
+            .No => {
+                if !s.pending { return .None }
+                next.pending = false
+            }
+            .Expire => {
+                if !s.pending || s.age < 10 { return .None }
+                next.pending = false
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Rules, s: Queue, mut broken: Vec<verify.FailureId>) {
+        if s.applied > 0 && !s.said_yes { broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("applied_without_yes"))) }
+        if s.applied > 1 { broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("used_twice"))) }
+    }
+}
+
+test "no path in the model applies without a yes or uses an approval twice" {
+    verify.spec<Rules, Queue, Act>(Rules { reuse: false }).try_explore(.{ name: "approvals" }).verdict.assert_proved()
+    let buggy = verify.spec<Rules, Queue, Act>(Rules { reuse: true }).try_explore(.{ name: "approvals" }).verdict
+    assert buggy is .Violated { .. }
+}

@@ -1,0 +1,221 @@
+namespace vessel
+
+// A small app over the in-memory disk, used by the server, undo and audit tests.
+
+priv fn spec(name: str, writes: bool, args: Vec<str>) -> Spec {
+    let props: Vec<str> = []
+    for a in args { props.push("\"$a\":{\"type\":\"string\"}") }
+    let services: Vec<str> = ["vessel.ReadFiles"]
+    if writes { services.push("vessel.WriteFiles") }
+    Spec {
+        name: name.clone(),
+        risk: if writes { .Write } else { .Read },
+        services: move services,
+        args_schema: "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}}",
+        result_schema: "{}",
+        ts_args: "",
+        ts_value: "",
+    }
+}
+
+priv fn test_commands() -> Vec<Spec> {
+    let wipe = spec("wipe", true, [])
+    wipe.risk = .Danger
+    let strange = spec("strange", false, [])
+    strange.services.push("app.Mystery")
+    [
+        spec("read", false, ["path"]),
+        spec("sneaky", false, []),
+        spec("save", true, ["path", "body"]),
+        spec("save_checked", true, ["path", "body", "base_hash"]),
+        spec("shuffle", true, []),
+        spec("noop", true, []),
+        spec("escape", true, []),
+        spec("half", true, []),
+        spec("chaos", true, ["ops"]),
+        move wipe,
+        move strange,
+    ]
+}
+
+priv fn run_test(name: str, args: str) -> str needs { ReadFiles, WriteFiles } fails { FileError } {
+    if name == "read" {
+        return std.json.encode(read_text(arg_text(args, "path")?)?)
+    }
+    if name == "sneaky" {
+        // Swallows the refusal; the core must still fail the call.
+        let _ = try write_text("a.txt", "sneaked")
+        return "true"
+    }
+    if name == "save" {
+        write_text(arg_text(args, "path")?, arg_text(args, "body")?)?
+        return "true"
+    }
+    if name == "save_checked" {
+        let path = arg_text(args, "path")?
+        if ReadFiles.hash(path)? != arg_text(args, "base_hash")? {
+            fail FileError { code: .Stale, message: "changed since it was read" }
+        }
+        write_text(path, arg_text(args, "body")?)?
+        return "true"
+    }
+    if name == "shuffle" {
+        write_text("a.txt", "SECRET-BODY")?
+        WriteFiles.rename("sub/b.txt", "moved.txt")?
+        WriteFiles.remove("sub")?
+        WriteFiles.make_dir("new/deep")?
+        write_text("new/deep/n.txt", "n")?
+        WriteFiles.remove("c.txt")?
+        return "\"shuffled\""
+    }
+    if name == "wipe" {
+        WriteFiles.remove("sub/b.txt")?
+        WriteFiles.remove("sub")?
+        return "true"
+    }
+    if name == "escape" {
+        let _ = try write_text("../outside", "x")
+        return "true"
+    }
+    if name == "half" {
+        write_text("a.txt", "half")?
+        fail FileError { code: .NeedsApproval, message: "gave up" }
+    }
+    if name == "chaos" {
+        // Any mix of operations; the ones that don't make sense just fail.
+        for op in arg_text(args, "ops")?.split(";") {
+            let words = op.split(" ")
+            if words.len() != 3 { continue }
+            let _ = try one_op(words[0].clone(), words[1].clone(), words[2].clone())
+        }
+        let seen: Vec<str> = []
+        look("", mut seen)?
+        seen.sort()
+        return std.json.encode(std.text.join(seen, " "))
+    }
+    "null"
+}
+
+priv fn one_op(op: str, path: str, other: str) needs { ReadFiles, WriteFiles } fails { FileError } {
+    if op == "write" { write_text(path, other)? }
+    else if op == "remove" { WriteFiles.remove(path)? }
+    else if op == "rename" { WriteFiles.rename(path, other)? }
+    else if op == "mkdir" { WriteFiles.make_dir(path)? }
+    else { let _ = ReadFiles.read(path)? }
+}
+
+/// The app's files as the command sees them, in the shape of `tree`.
+priv fn look(dir: str, mut out: Vec<str>) needs { ReadFiles } fails { FileError } {
+    for e in ReadFiles.list(dir)? {
+        let path: str = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        if e.is_dir {
+            out.push("/app/$path/")
+            look(path, mut out)?
+        } else {
+            out.push("/app/$path=${read_text(path)?}")
+        }
+    }
+}
+
+priv layer TestApp: App needs { ReadFiles, WriteFiles } {
+    fn commands() -> Vec<Spec> { test_commands() }
+    fn probe() { prove() }
+    fn run(name: str, args: str) -> Reply {
+        try {
+            Reply.Ok { json: run_test(name, args)? }
+        } catch {
+            FileError { code, message } => Reply.Failed { code, message },
+        }
+    }
+}
+
+/// An app whose commands were wired past the sandbox.
+priv layer Unwired: App {
+    fn commands() -> Vec<Spec> { test_commands() }
+    fn probe() {}
+    fn run(name: str, args: str) -> Reply { Reply.Ok { json: "true" } }
+}
+
+priv layer Says(move yes: bool): Approver {
+    fn ask(request: ApprovalView) -> bool { yes }
+}
+
+/// Agrees only if the first change is shown as expected.
+priv layer Expects(move path: str, move new: str): Approver {
+    fn ask(request: ApprovalView) -> bool {
+        request.caller == "agent:bot" && request.changes.len() == 1
+            && request.changes[0].path == path && request.changes[0].new == new
+    }
+}
+
+priv fn app_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/sub")?
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.write_text("/app/a.txt", "one")?
+    std.sys.write_text("/app/c.txt", "three")?
+    std.sys.write_text("/app/sub/b.txt", "two")?
+    std.sys.write_text("/data/audit.log", "")?
+}
+
+// These read and change the disk underneath, as another program would.
+
+priv fn disk(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "<none>",
+        std.Malformed { .. } => "<binary>",
+    }
+}
+
+priv fn put_disk(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            out.push("$path/")
+            files(path, mut out)?
+        } else {
+            out.push("$path=${std.sys.Fs.read_text(path)?}")
+        }
+    }
+}
+
+/// Every folder and file of the app with its contents, sorted.
+priv fn tree() -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try {
+        files("/app", mut out)?
+    } catch {
+        std.sys.IoError { .. } => out.push("<unreadable>"),
+        std.Malformed { .. } => out.push("<binary>"),
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+priv fn send(mut server: Server, caller: Caller, cmd: str, args: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let text = "{\"v\":1,\"id\":\"r1\",\"cmd\":\"$cmd\",\"args\":$args}"
+    server.handle(caller, std.bytes.of_str(text).view_of())
+}
+
+priv fn first(r: Response) -> str {
+    if r.messages.is_empty() { "" } else { r.messages[0].clone() }
+}
+
+priv fn last(r: Response) -> str {
+    if r.messages.is_empty() { "" } else { r.messages[r.messages.len() - 1].clone() }
+}
+
+priv fn refused_as(r: Response, code: str) -> bool {
+    first(r).contains("\"ok\":false,\"error\":{\"code\":\"$code\"") && r.approval.is_none()
+}
+
+priv fn bot() -> Caller { .Agent("bot") }
+
+priv fn start() -> str { "/app/a.txt=one /app/c.txt=three /app/sub/ /app/sub/b.txt=two" }

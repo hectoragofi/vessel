@@ -1,0 +1,36 @@
+namespace vessel
+
+/// Who is asking. The transport sets it; no message can.
+pub enum Caller {
+    Ui
+    Agent { name: str }
+    Unknown
+}
+
+pub fn Caller.text(c: Caller) -> str {
+    match c {
+        .Ui => "ui",
+        .Agent(name) => "agent:$name",
+        .Unknown => "unknown",
+    }
+}
+
+/// How much a command may do. It follows from what the command needs.
+@derive(std.Eq, Copy)
+pub enum Risk {
+    Read
+    Write
+    Danger
+}
+
+/// The risk a command runs at. Nothing or only `vessel.ReadFiles` in `needs` is `.Read`, anything
+/// else `.Write`, and the declared risk can only raise that. A service Vessel doesn't know has no
+/// risk: the command is refused.
+pub fn risk_for(services: [str], declared: Risk) -> Option<Risk> {
+    let writes: bool = false
+    for s in services {
+        if s == "vessel.WriteFiles" { writes = true }
+        else if s != "vessel.ReadFiles" { return .None }
+    }
+    .Some(if declared is .Danger { .Danger } else if writes || declared is .Write { .Write } else { .Read })
+}

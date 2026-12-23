@@ -1,0 +1,450 @@
+namespace vessel
+
+/// How long an approval can be answered.
+pub const APPROVAL_NS: u64 = 600_000_000_000
+/// Most approvals waiting at once.
+pub const MAX_PENDING: u64 = 16
+/// Most finished approvals remembered for `status`.
+pub const MAX_DONE: u64 = 64
+
+/// One change as the owner sees it. Every string is safe to show as plain text.
+pub struct ChangeView {
+    pub path: str
+    pub kind: str
+    pub old: str
+    pub new: str
+}
+
+/// What the owner is asked to approve.
+pub struct ApprovalView {
+    pub id: str
+    /// `ui`, or `agent:<name>`: the text below came from there.
+    pub caller: str
+    pub command: str
+    pub args: str
+    pub changes: Vec<ChangeView>
+}
+
+/// Asks the owner, outside the web page. Nothing in the protocol reaches it.
+pub service Approver {
+    fn ask(request: ApprovalView) -> bool;
+}
+
+@derive(std.Eq, Copy)
+pub enum State {
+    Pending
+    Applied
+    Denied
+    Expired
+    Stale
+    Failed
+}
+
+pub struct Status {
+    pub state: State
+    /// The command's result once `Applied`.
+    pub value: str
+    pub message: str
+}
+
+priv struct Approval {
+    id: str
+    request: str
+    caller: Caller
+    command: str
+    args: str
+    changes: Vec<Change>
+    moves: Vec<Moved>
+    value: str
+    created: u64
+}
+
+priv struct Finished {
+    id: str
+    caller: str
+    status: Status
+}
+
+/// The core's state for one app.
+pub struct Server {
+    priv log: str
+    priv pending: Vec<Approval>
+    priv done: Vec<Finished>
+    priv undo: Vec<Change>
+    priv next: u64 = 1
+}
+
+/// `log` is the audit log file, outside the app's folders.
+pub fn Server.new(log: str) -> Server {
+    Server { log: log.clone(), pending: [], done: [], undo: [] }
+}
+
+/// What to send to the page or the agent, in order.
+pub struct Response {
+    pub messages: Vec<str>
+    /// Set when the call now waits for [[vessel.Server.review]].
+    pub approval: Option<str> = .None
+}
+
+priv fn reply(move text: str) -> Response { Response { messages: [move text] } }
+
+priv fn logged(log: str, caller: str, command: str, decision: str, changes: [Change], moves: [Moved])
+    -> bool needs { std.sys.Fs, std.sys.Clock, Session } {
+    try {
+        append(log, audit_line(caller, command, decision, changes, moves))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn refused(log: str, caller: str, command: str, id: str, code: ErrorCode, message: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
+    // A refusal stands whether or not it could be written down.
+    let _ = logged(log, caller, command, code.text(), [], [])
+    reply(failure_text(id, code, message))
+}
+
+priv struct Ran {
+    value: str
+    error: Option<FileError>
+    changes: Vec<Change>
+    moves: Vec<Moved>
+}
+
+/// Runs a command on the overlay. A violation wins over whatever the command answered.
+priv fn execute(command: str, args: str, mode: Mode) -> Ran needs { App, Session } {
+    Session.begin(mode)
+    let value: str = ""
+    let error: Option<FileError> = .None
+    match App.run(command, args) {
+        .Ok(json) => value = json.clone(),
+        .Failed { code, message } => {
+            // A command may say why it failed, but not speak for the core.
+            let kept: ErrorCode = if code is .NotFound | .Stale | .BadArgs { code } else { .Failed }
+            error = .Some(FileError { code: kept, message: message.clone() })
+        }
+    }
+    let rec = Session.end()
+    if rec.violation is .Some(v) {
+        error = .Some(FileError { code: v.code, message: v.message.clone() })
+    }
+    let changes = std.mem.replace(mut rec.changes, [])
+    let moves = std.mem.replace(mut rec.moves, [])
+    if error.is_some() {
+        return Ran { value: "", error: move error, changes: [], moves: [] }
+    }
+    if !is_json(value) {
+        return Ran { value: "", error: .Some(FileError { message: "the command returned invalid JSON" }), changes: [], moves: [] }
+    }
+    Ran { value: move value, error: .None, changes: move changes, moves: move moves }
+}
+
+priv fn wired() -> bool needs { App, Session } {
+    Session.begin(.ReadOnly)
+    App.probe()
+    Session.end().wired
+}
+
+/// Writes the intent, applies, writes the outcome, and remembers the changes for undo.
+priv fn commit(mut server: Server, caller: str, command: str, move changes: Vec<Change>, moves: [Moved])
+    needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    if !logged(server.log, caller, command, "applying", changes.view_of(), moves) {
+        fail ApplyError { code: .Failed, message: "the audit log can't be written, so nothing was changed" }
+    }
+    if changes.is_empty() { return }
+    let outcome = try apply(changes.view_of())
+    if outcome is .Err(e) {
+        let _ = logged(server.log, caller, command, e.code.text(), changes.view_of(), moves)
+        fail ApplyError { code: e.code, message: e.message.clone() }
+    }
+    let _ = logged(server.log, caller, command, "applied", changes.view_of(), moves)
+    server.undo = move changes
+}
+
+priv fn changed_event(changes: [Change]) -> str needs { Session } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"event\":\"vessel.changed\",\"data\":{\"paths\":[")
+    for i in 0..changes.len() {
+        if i > 0 { out.push_str(",") }
+        push_json_str(mut out, Session.relative(changes[i].path))
+    }
+    out.push_str("]}}")
+    finish(move out)
+}
+
+priv fn waiting_event(request: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"event\":\"vessel.waiting\",\"data\":{\"id\":")
+    push_json_str(mut out, request)
+    out.push_str("}}")
+    finish(move out)
+}
+
+priv fn summary(changes: [Change], moves: [Moved]) -> str needs { Session } {
+    if changes.is_empty() { return "no file changes" }
+    let parts: Vec<str> = []
+    for i in 0..changes.len() {
+        if parts.len() == 20 {
+            parts.push("and ${changes.len() - 20} more")
+            break
+        }
+        parts.push("${kind_of(changes[i], moves)} ${visible_line(Session.relative(changes[i].path))}")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn pending_bytes(pending: [Approval]) -> u64 {
+    let total: u64 = 0
+    for a in pending {
+        for c in a.changes { total += bytes_of(c.before) + bytes_of(c.after) }
+    }
+    total
+}
+
+/// Answers one message. `caller` comes from the transport.
+pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let who: str = caller.text()
+    let parsed: Result<Request, Reject> = try parse_request(bytes)
+    let request: Request = match parsed {
+        .Ok(r) => r.clone(),
+        .Err(e) => return refused(server.log, who, "", e.id, e.code, e.message),
+    }
+    let id = request.id.clone()
+    let name = request.cmd.clone()
+    if !wired() {
+        return refused(server.log, who, name, id, .Denied, "the app's commands are not running on the sandbox")
+    }
+    let found: u64 = 0
+    let declared: Risk = .Write
+    let services: Vec<str> = []
+    let schema: str = ""
+    for spec in App.commands() {
+        if spec.name != name { continue }
+        found += 1
+        declared = spec.risk
+        services = spec.services.clone()
+        schema = spec.args_schema.clone()
+    }
+    if found == 0 { return refused(server.log, who, name, id, .UnknownCommand, "no such command") }
+    if found > 1 { return refused(server.log, who, name, id, .Denied, "the command is registered twice") }
+    let decision = decide(caller, services.view_of(), declared)
+    if decision == .Refuse { return refused(server.log, who, name, id, .Denied, "not allowed") }
+    let bad: str = ""
+    try {
+        let _ = read_args(request.args, schema)?
+    } catch {
+        Mismatch { message } => bad = message.clone(),
+    }
+    if !bad.is_empty() { return refused(server.log, who, name, id, .BadArgs, bad) }
+
+    let mode: Mode = if decision == .ReadOnly { .ReadOnly } else { .Rehearse }
+    let ran: Ran = execute(name, request.args, mode)
+    if ran.error is .Some(e) { return refused(server.log, who, name, id, e.code, e.message) }
+
+    if decision == .ReadOnly {
+        if !logged(server.log, who, name, "ran", [], []) {
+            return reply(failure_text(id, .Failed, "the audit log can't be written"))
+        }
+        return reply(success_text(id, ran.value))
+    }
+    // An agent's write that changes nothing has nothing to approve. Danger always asks.
+    let nothing: bool = !(declared is .Danger) && ran.changes.is_empty()
+    if decision == .Run || nothing {
+        let changes = std.mem.replace(mut ran.changes, [])
+        try {
+            commit(mut server, who, name, move changes, ran.moves.view_of())?
+        } catch {
+            ApplyError { code, message } => return reply(failure_text(id, code, message)),
+        }
+        return reply(success_text(id, ran.value))
+    }
+
+    // It needs the owner.
+    let dropped = server.expire()
+    let held = pending_bytes(server.pending.view_of())
+    let extra: u64 = 0
+    for c in ran.changes { extra += bytes_of(c.before) + bytes_of(c.after) }
+    if server.pending.len() >= MAX_PENDING || held + extra > 2 * MAX_RECORDED {
+        return refused(server.log, who, name, id, .Failed, "too many calls are waiting for approval")
+    }
+    if !logged(server.log, who, name, "waiting", ran.changes.view_of(), ran.moves.view_of()) {
+        return reply(failure_text(id, .Failed, "the audit log can't be written"))
+    }
+    let approval = "a${server.next}"
+    server.next += 1
+    let text = summary(ran.changes.view_of(), ran.moves.view_of())
+    let response: Response = Response { messages: std.mem.replace(mut dropped.messages, []), approval: .Some(approval.clone()) }
+    match caller {
+        .Ui => response.messages.push(waiting_event(id)),
+        _ => response.messages.push(failure_text(id, .NeedsApproval, "approval $approval: $text")),
+    }
+    server.pending.push(Approval {
+        id: approval,
+        request: id,
+        caller: caller.clone(),
+        command: name,
+        args: request.args.clone(),
+        changes: std.mem.replace(mut ran.changes, []),
+        moves: std.mem.replace(mut ran.moves, []),
+        value: std.mem.replace(mut ran.value, ""),
+        created: std.sys.Clock.now(),
+    })
+    response
+}
+
+priv fn is_expired(created: u64) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() - created >= APPROVAL_NS
+}
+
+priv fn shown(e: Entry) -> str {
+    match e {
+        .Absent => "",
+        .Dir => "<folder>",
+        .File(bytes) => {
+            try {
+                visible(std.text.from_utf8(bytes.clone())?)
+            } catch {
+                std.Malformed { .. } => "<binary, ${bytes.len()} bytes, ${hash_bytes(bytes.view_of())}>",
+            }
+        }
+    }
+}
+
+priv fn view_of_approval(a: Approval) -> ApprovalView needs { Session } {
+    let changes: Vec<ChangeView> = []
+    for c in a.changes {
+        changes.push(ChangeView {
+            path: visible_line(Session.relative(c.path)),
+            kind: kind_of(c, a.moves.view_of()),
+            old: shown(c.before),
+            new: shown(c.after),
+        })
+    }
+    ApprovalView {
+        id: a.id.clone(),
+        caller: visible_line(a.caller.text()),
+        command: visible_line(a.command),
+        args: visible(a.args),
+        changes: move changes,
+    }
+}
+
+priv fn remember(mut server: Server, id: str, caller: str, move status: Status) {
+    if server.done.len() >= MAX_DONE { let _ = try server.done.remove(0) }
+    server.done.push(Finished { id: id.clone(), caller: caller.clone(), status: move status })
+}
+
+/// Records an approval that will not be applied, and answers the page if it is waiting.
+priv fn close_approval(mut server: Server, move a: Approval, state: State, code: ErrorCode, message: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
+    let who = a.caller.text()
+    let decision: str = if state is .Expired { "expired" } else if state is .Denied { "denied" } else { code.text() }
+    let _ = logged(server.log, who, a.command, decision, a.changes.view_of(), a.moves.view_of())
+    remember(mut server, a.id, who, Status { state, value: "", message: message.clone() })
+    match a.caller {
+        .Ui => reply(failure_text(a.request, code, message)),
+        _ => Response { messages: [] },
+    }
+}
+
+priv fn take_pending(mut server: Server, id: str) -> Option<Approval> {
+    for i in 0..server.pending.len() {
+        if server.pending[i].id == id { return (try server.pending.remove(i)).ok() }
+    }
+    .None
+}
+
+/// Drops approvals older than ten minutes. A waiting page gets `denied`.
+pub fn Server.expire(mut server: Server) -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
+    let old: Vec<str> = []
+    for a in server.pending {
+        if is_expired(a.created) { old.push(a.id.clone()) }
+    }
+    let out: Response = Response { messages: [] }
+    for id in old {
+        if take_pending(mut server, id) is .Some(a) {
+            let r = close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
+            for m in r.messages { out.messages.push(m.clone()) }
+        }
+    }
+    out
+}
+
+/// Asks the owner about a waiting call and applies it if they agree. An approval is taken out of
+/// the queue before anything else, so it works once.
+pub fn Server.review(mut server: Server, id: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session, Approver } {
+    let .Some(a) = take_pending(mut server, id) else { return Response { messages: [] } }
+    if is_expired(a.created) {
+        return close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
+    }
+    let yes: bool = Approver.ask(view_of_approval(a))
+    if is_expired(a.created) {
+        return close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
+    }
+    if !yes { return close_approval(mut server, move a, .Denied, .Denied, "the owner said no") }
+
+    let who = a.caller.text()
+    let value = a.value.clone()
+    // The recorded bytes are applied; the command does not run again.
+    let changes: Vec<Change> = []
+    let moves: Vec<Moved> = []
+    for c in a.changes { changes.push(Change { path: c.path.clone(), before: c.before.clone(), after: c.after.clone() }) }
+    for m in a.moves { moves.push(Moved { from: m.from.clone(), to: m.to.clone() }) }
+    let event = changed_event(changes.view_of())
+    let touched: bool = !changes.is_empty()
+    try {
+        commit(mut server, who, a.command, move changes, moves.view_of())?
+    } catch {
+        ApplyError { code, message } => {
+            let state: State = if code is .Stale { .Stale } else { .Failed }
+            return close_approval(mut server, move a, state, code, message)
+        }
+    }
+    remember(mut server, a.id, who, Status { state: .Applied, value: value.clone(), message: "" })
+    match a.caller {
+        .Ui => reply(success_text(a.request, value)),
+        _ => if touched { reply(move event) } else { Response { messages: [] } },
+    }
+}
+
+/// What became of an approval. An agent only sees its own.
+pub fn Server.status(server: Server, caller: Caller, id: str) -> Option<Status> {
+    let who = caller.text()
+    let mine: bool = caller is .Ui
+    for a in server.pending {
+        if a.id == id && (mine || a.caller.text() == who) {
+            return .Some(Status { state: .Pending, value: "", message: "" })
+        }
+    }
+    for f in server.done {
+        if f.id == id && (mine || f.caller == who) {
+            return .Some(Status { state: f.status.state, value: f.status.value.clone(), message: f.status.message.clone() })
+        }
+    }
+    .None
+}
+
+/// Takes back the last applied changes, unless the files changed since. For the host; there is no
+/// protocol message for it.
+pub fn Server.undo(mut server: Server)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    if server.undo.is_empty() {
+        fail ApplyError { code: .Failed, message: "there is nothing to undo" }
+    }
+    let back = inverse(server.undo.view_of())
+    let kept = std.mem.replace(mut server.undo, [])
+    try {
+        commit(mut server, "owner", "vessel.undo", inverse(kept.view_of()), [])?
+    } catch {
+        ApplyError { code, message } => {
+            server.undo = move kept
+            fail ApplyError { code, message }
+        }
+    }
+    server.undo = []
+    let event = changed_event(back.view_of())
+    reply(move event)
+}

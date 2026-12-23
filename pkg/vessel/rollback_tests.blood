@@ -1,0 +1,108 @@
+namespace vessel
+
+priv struct Count {
+    seen: u64 = 0
+}
+
+priv fn trip(count: std.sync.Shared<std.sync.Mutex<Count>>, ok: u64, bad: u64, path: str) fails { std.sys.IoError } {
+    let n = std.sync.Shared.with_mutex<Count, u64>(count) { mut c =>
+        c.seen += 1
+        c.seen
+    }
+    if n > ok && n <= ok + bad { fail std.sys.io_of(std.os.EIO, path) }
+}
+
+priv fn new_count() -> std.sync.Shared<std.sync.Mutex<Count>> { std.sync.Shared.new_mutex<Count>(Count {}) }
+
+/// A disk whose writes, removals and new folders number `ok + 1` to `ok + bad` fail.
+priv layer FailingDisk(move ok: u64, move bad: u64): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<Count>> = new_count()
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        trip(count, ok, bad, path)?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        trip(count, ok, bad, path)?
+        std.sys.Fs.remove(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        trip(count, ok, bad, path)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+priv fn shuffle_now() -> (str, str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log")
+    let r = send(mut server, .Ui, "shuffle", "{}")
+    (first(r), tree())
+}
+
+priv fn after_shuffle() -> str {
+    "/app/a.txt=SECRET-BODY /app/moved.txt=two /app/new/ /app/new/deep/ /app/new/deep/n.txt=n"
+}
+
+test "a write that fails halfway restores everything" {
+    let failures: u64 = 0
+    // `ok` writes succeed, then one fails. The eight steps of the change set are covered.
+    for ok in 0..12 {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { FailingDisk(ok, 1) } {
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } {
+                        let (reply, disk_now) = shuffle_now()
+                        if reply.contains("\"ok\":true") {
+                            assert disk_now == after_shuffle()
+                        } else {
+                            failures += 1
+                            assert reply.contains("\"code\":\"failed\"")
+                            assert reply.contains("nothing was changed")
+                            assert disk_now == start()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert failures == 8
+}
+
+test "if the disk keeps failing, the reply names what could not be restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { FailingDisk(4, 1000) } {
+            provide { Files(["/app"], false) } {
+                provide { TestApp } {
+                    assert shuffle_now().0.contains("could not be restored")
+                }
+            }
+        }
+    }
+}
+
+// The same with std's simulated disk, whose `eio_at`th write or sync fails.
+test "on a simulated failing disk a change is applied whole or not at all" {
+    let hit: u64 = 0
+    for eio_at in 1..20 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs, std.sys.Clock.Test } {
+                if (try app_fixture()).is_err() { continue }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } {
+                        let (reply, disk_now) = shuffle_now()
+                        assert disk_now == after_shuffle() || disk_now == start()
+                        if reply.contains("\"ok\":true") {
+                            assert disk_now == after_shuffle()
+                        } else {
+                            assert disk_now == start()
+                            hit += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert hit > 0
+}

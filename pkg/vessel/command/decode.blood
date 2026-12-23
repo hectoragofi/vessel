@@ -1,0 +1,207 @@
+// What the code written by the derive calls at run time. Apps don't call these.
+namespace vessel
+
+/// Arguments or a result that don't match the schema.
+pub struct Mismatch { pub message: str }
+
+priv fn schema_of(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn string_of(v: std.json.Value) -> str {
+    match v { std.json.Value.Str { value } => value.clone(), _ => "" }
+}
+
+priv fn member_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound => .None }
+}
+
+priv fn integer_of(v: std.json.Value) -> i64 {
+    match v {
+        std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow => 0i64,
+        },
+        _ => 0i64,
+    }
+}
+
+priv fn count_of(keys: buf<str>, k: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == k { n += 1 }
+    }
+    n
+}
+
+priv fn mismatch(at: str, what: str) -> vessel.Mismatch { Mismatch { message: "$at: $what" } }
+
+/// Strict check of `v` against the schema subset the derive writes: every declared field is present
+/// exactly once, no other field is, and every integer is in range and inside +-(2^53-1).
+pub fn check_value(v: std.json.Value, s: std.json.Value, at: str) fails { vessel.Mismatch } {
+    if member_of(s, "enum") is .Some(names) {
+        let found: bool = false
+        if v is std.json.Value.Str { .. } {
+            let got: str = string_of(v)
+            match names {
+                std.json.Value.List { items } => {
+                    for i in 0..items.len() {
+                        if string_of(items[i]) == got { found = true }
+                    }
+                },
+                _ => (),
+            }
+        }
+        if !found { fail mismatch(at, "not a known variant") }
+        return ()
+    }
+    if member_of(s, "anyOf") is .Some(options) {
+        check_any(v, options, at)?
+        return ()
+    }
+    let kind: str = if member_of(s, "type") is .Some(t) { string_of(t) } else { "" }
+    match kind {
+        "boolean" => { if !(v is std.json.Value.Bool { .. }) { fail mismatch(at, "expected boolean") } },
+        "string" => { if !(v is std.json.Value.Str { .. }) { fail mismatch(at, "expected string") } },
+        "null" => { if !(v is std.json.Value.Null) { fail mismatch(at, "expected null") } },
+        "number" => { if !(v is std.json.Value.Number { .. }) { fail mismatch(at, "expected number") } },
+        "integer" => check_integer(v, s, at)?,
+        "array" => {
+            let item: std.json.Value = if member_of(s, "items") is .Some(i) { i.clone() } else { .Null }
+            match v {
+                std.json.Value.List { items } => {
+                    for i in 0..items.len() { check_value(items[i], item, "$at[$i]")? }
+                },
+                _ => fail mismatch(at, "expected array"),
+            }
+        },
+        "object" => check_object(v, s, at)?,
+        _ => fail mismatch(at, "the schema is broken"),
+    }
+}
+
+priv fn check_integer(v: std.json.Value, s: std.json.Value, at: str) fails { vessel.Mismatch } {
+    match v {
+        std.json.Value.Number { value } => {
+            let n: i64 = try { std.num.parse_i64(value.text)? } catch {
+                std.Malformed { .. } => fail mismatch(at, "expected an integer"),
+                std.Overflow => fail mismatch(at, "integer out of range"),
+            }
+            let lo: i64 = if member_of(s, "minimum") is .Some(m) { integer_of(m) } else { 0 }
+            let hi: i64 = if member_of(s, "maximum") is .Some(m) { integer_of(m) } else { 0 }
+            if n < lo || n > hi { fail mismatch(at, "integer ${value.text} out of range") }
+        },
+        _ => fail mismatch(at, "expected integer"),
+    }
+}
+
+priv fn check_object(v: std.json.Value, s: std.json.Value, at: str) fails { vessel.Mismatch } {
+    let props: std.json.Value = if member_of(s, "properties") is .Some(p) { p.clone() } else { .Null }
+    match v {
+        std.json.Value.Object { keys, values } => match props {
+            std.json.Value.Object { keys: want, values: schemas } => {
+                for i in 0..keys.len() {
+                    if count_of(want, keys[i]) == 0 { fail mismatch(at, "unknown field ${keys[i]}") }
+                }
+                for i in 0..want.len() {
+                    let k: str = want[i].clone()
+                    let n: u64 = count_of(keys, k)
+                    if n == 0 { fail mismatch(at, "missing field $k") }
+                    if n > 1 { fail mismatch(at, "duplicate field $k") }
+                    for j in 0..keys.len() {
+                        if keys[j] == k { check_value(values[j], schemas[i], "$at.$k")? }
+                    }
+                }
+            },
+            _ => fail mismatch(at, "the schema is broken"),
+        },
+        _ => fail mismatch(at, "expected object"),
+    }
+}
+
+/// `anyOf` is written for two shapes: an `Option` (`[T, null]`) and an enum with data.
+priv fn check_any(v: std.json.Value, options: std.json.Value, at: str) fails { vessel.Mismatch } {
+    match options {
+        std.json.Value.List { items } => {
+            let optional: bool = items.len() == 2 && is_null_schema(items[1])
+            if optional {
+                if !(v is std.json.Value.Null) { check_value(v, items[0], at)? }
+                return ()
+            }
+            let ok: bool = false
+            for i in 0..items.len() {
+                let fits: bool = try {
+                    check_value(v, items[i], at)?
+                    true
+                } catch { vessel.Mismatch { .. } => false }
+                if fits { ok = true }
+            }
+            if !ok { fail mismatch(at, "matches no variant") }
+        },
+        _ => fail mismatch(at, "the schema is broken"),
+    }
+}
+
+priv fn is_null_schema(s: std.json.Value) -> bool {
+    if member_of(s, "type") is .Some(t) { string_of(t) == "null" } else { false }
+}
+
+pub fn read_args(text: str, schema: str) -> std.json.Value fails { vessel.Mismatch } {
+    let v: std.json.Value = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => fail Mismatch { message: "arguments are not JSON" },
+    }
+    check_value(v, schema_of(schema), "args")?
+    v
+}
+
+pub fn read_arg<T: std.Json>(v: std.json.Value, name: str) -> T fails { vessel.Mismatch } {
+    try { std.json.decode<T>(v.get(name)?.encode())? } catch {
+        std.json.Bad { .. } => fail Mismatch { message: "args.$name: could not decode" },
+        NotFound => fail Mismatch { message: "args.$name: missing" },
+    }
+}
+
+/// The result is checked too, so an integer a page would round never leaves silently.
+pub fn reply_ok(json: str, schema: str) -> vessel.Reply {
+    try {
+        check_value(std.json.decode<std.json.Value>(json)?, schema_of(schema), "result")?
+        vessel.Reply.Ok { json: json.clone() }
+    } catch {
+        std.json.Bad { .. } => vessel.Reply.Failed { code: .Failed, message: "the result is not JSON" },
+        vessel.Mismatch { message } => vessel.Reply.Failed { code: .Failed, message: message.clone() },
+    }
+}
+
+pub fn reply_bad_args(message: str) -> vessel.Reply {
+    .Failed { code: .BadArgs, message: message.clone() }
+}
+
+/// A declared failure. The code passes through; the core decides which ones a command may claim.
+pub fn reply_failed(code: vessel.ErrorCode, message: str) -> vessel.Reply {
+    .Failed { code, message: message.clone() }
+}
+
+/// One field of a failure that has no `message`, added to the text so far.
+pub fn failure_field<T: std.Show>(sofar: str, name: str, value: T) -> str {
+    "$sofar $name=$value"
+}
+
+pub fn make_spec(
+    name: str,
+    services: str,
+    risk: vessel.Risk,
+    args_schema: str,
+    result_schema: str,
+    ts_args: str,
+    ts_value: str,
+) -> vessel.Spec {
+    let list: Vec<str> = []
+    for s in services.split(";") {
+        if !s.is_empty() { list.push(s.clone()) }
+    }
+    vessel.Spec {
+        name: name.clone(), risk, services: move list,
+        args_schema: args_schema.clone(), result_schema: result_schema.clone(),
+        ts_args: ts_args.clone(), ts_value: ts_value.clone(),
+    }
+}

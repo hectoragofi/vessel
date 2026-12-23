@@ -1,0 +1,9 @@
+namespace cmds
+
+// Lock 1: only Vessel's services in `needs`, so there is no authority to open the real disk.
+
+pub fn escape() needs { vessel.ReadFiles } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write("escaped", std.bytes.of_str("x"))?
+    }
+}

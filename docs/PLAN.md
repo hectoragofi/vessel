@@ -24,6 +24,9 @@ Update this section only with results that were actually run.
 - 23 Dec 2026, JavaScript side built: `js/` passes 51 tests and `examples/notes/web/` passes 18, both rerun by
   the manager. The app has only run in a headless browser with an in-memory host, never in WebView2.
 
+- 23 Dec 2026, safety core, first version: 48 tests pass in `pkg/vessel/` and `locks/check.sh` proves both locks,
+  rerun by the manager. Tested on Windows only. `blood lint` still exits 1 on four derive warnings.
+
 ## Layout
 
 | Folder | Holds | Rules |
@@ -94,7 +97,7 @@ Network and process services come later and count as `write` that can't be rehea
 Limits of the derive in Blood 0.0.19: list services one by one, because bundles don't compile. Failures must be
 structs. Nested types need `@derive(std.Json)` without renames. Integers beyond 2^53-1 are refused, so send
 large ids as text. Commands can't be collected automatically: `vessel gen` writes the dispatch `match`, the
-spec list and the TypeScript map from `blood --json map --sig`, and fails if a command is missing.
+spec list, the whole `vessel.App` layer (`commands`, `probe`, `run`) and the TypeScript map from `blood --json map --sig`, and fails if a command is missing.
 
 ## Callers and risk
 
@@ -122,16 +125,23 @@ spec list and the TypeScript map from `blood --json map --sig`, and fails if a c
 2. Record each change: path, kind (create, edit, delete, rename), old content hash, old and new bytes.
 3. Create an approval holding the command, the arguments and the recorded changes. It works once and
    expires after 10 minutes.
-4. On approval, check every old hash again. If a file changed since, fail with `stale` and apply nothing.
+4. On approval, check every old hash again, and the hash of every file the command read. If one changed since,
+   fail with `stale` and apply nothing.
 5. Save the old bytes for undo, then apply the recorded changes. If one fails halfway, restore the rest.
 6. Write the audit entry.
+
+**Waiting never blocks.** The approval window is native but not modal for the core: the page and other calls
+keep working while the owner decides. The core hands out the request, and gets the answer later by id.
+
+**Undo is for agent changes.** The core keeps the last 20 applied agent change sets. The page's own saves never
+push one out. Undo is refused with `stale` if a file changed since.
 
 ## Rules that must not break
 
 - **The page can't approve anything.** Approval happens in a native dialog outside the web page.
 - **Agents can't approve anything.** There is no approve tool in MCP and no protocol message for it.
-- **Files stay inside the app's folders.** Check after resolving the real path. Refuse `..` escapes,
-  symlinks and junctions that lead outside, UNC and device paths, alternate data streams and reserved names.
+- **Files stay inside the app's folders.** Check after resolving the real path. Refuse every `..`, every
+  symlink and junction below an app folder, UNC and device paths, alternate data streams and reserved names.
 - **Only the app's own page can send commands.** Check the origin of every message. Other links open in
   the normal browser. Developer tools are off in release builds.
 - **Text from an agent is data.** The dialog shows it as plain text, marks it as coming from the agent,
@@ -140,6 +150,13 @@ spec list and the TypeScript map from `blood --json map --sig`, and fails if a c
 
 Known limit: Blood is pre-alpha and its ownership checker has known gaps. Vessel limits what commands an
 agent can call. It is not a sandbox for hostile native code. Say this in the README.
+
+More known limits, also for the README:
+
+- Another program can change a file, or swap a folder for a junction, between the last check and the write.
+- There is no journal, so a crash while applying can leave part of a change on disk.
+- Hard links aren't detected, and file permissions and attributes aren't restored.
+- Waiting approvals and undo history are lost on restart.
 
 ## Agent access
 

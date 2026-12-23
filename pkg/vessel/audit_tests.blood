@@ -1,0 +1,49 @@
+namespace vessel
+
+test "the log names who, what, the decision and hashes, never contents or arguments" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let _ = send(mut server, .Agent("b\nt"), "save", r#"{"path":"a.txt","body":"SECRET-ARG"}"#)
+                let _ = send(mut server, .Ui, "shuffle", "{}")
+                let _ = send(mut server, .Unknown, "read", r#"{"path":"SECRET-PATH"}"#)
+                let log = disk("/data/audit.log")
+                assert !log.contains("SECRET")
+                let lines: Vec<str> = []
+                for line in log.lines() {
+                    assert is_json(line)
+                    lines.push(line.clone())
+                }
+                assert lines.len() == 4
+                assert lines[0].contains("\"caller\":\"agent:b\\nt\",\"command\":\"save\",\"decision\":\"waiting\"")
+                assert lines[0].contains("\"path\":\"a.txt\",\"kind\":\"edit\",\"old\":\"${hash_bytes(std.bytes.of_str("one").view_of())}\"")
+                assert lines[1].contains("\"decision\":\"applying\"")
+                assert lines[2].contains("\"decision\":\"applied\"")
+                assert lines[3].contains("\"caller\":\"unknown\"")
+                assert lines[3].contains("\"decision\":\"denied\"")
+                // Only ever added to.
+                let _ = send(mut server, .Ui, "noop", "{}")
+                assert disk("/data/audit.log").starts_with(log)
+            }
+        }
+    }
+}
+
+test "nothing is applied if the log can't be written, or sits inside the app folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                for log in ["/app/audit.log", "audit.log", "/data"] {
+                    let server = Server.new(log)
+                    assert first(send(mut server, .Ui, "shuffle", "{}")).contains("\"code\":\"failed\"")
+                    assert refused_as(send(mut server, bot(), "shuffle", "{}"), "failed")
+                    assert first(send(mut server, .Ui, "read", r#"{"path":"a.txt"}"#)).contains("\"code\":\"failed\"")
+                    assert tree() == start()
+                }
+            }
+        }
+    }
+}

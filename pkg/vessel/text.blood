@@ -1,0 +1,41 @@
+namespace vessel
+
+priv fn is_hidden(c: u32) -> bool {
+    (c < 0x20 && c != '\n' && c != '\t') || (c >= 0x7F && c <= 0xA0) || c == 0xAD || c == 0x034F
+        || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x1680 || c == 0x17B4 || c == 0x17B5
+        || (c >= 0x180B && c <= 0x180F) || (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F)
+        || (c >= 0x205F && c <= 0x206F) || c == 0x2800 || c == 0x3000 || c == 0x3164
+        || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF0 && c <= 0xFFFB)
+        || (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+priv fn push_code(mut out: str, c: u32) {
+    let digits: str = "0123456789ABCDEF"
+    out.push("<U+")
+    let started: bool = false
+    for i in 0..8 {
+        let shift: u32 = 28 - i.to_u32() * 4
+        let d: u64 = ((c >> shift) & 0xF).to_u64()
+        if d != 0 || shift <= 12 { started = true }
+        if started { out.push(digits[d..d + 1]) }
+    }
+    out.push(">")
+}
+
+/// `s` with control, invisible and direction-changing characters written out as `<U+XXXX>`,
+/// for showing text from an agent. Newlines and tabs stay.
+pub fn visible(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if is_hidden(d.c) { push_code(mut out, d.c) } else { out.push(s[at..at + d.len]) }
+        at += d.len
+    }
+    out
+}
+
+/// [[vessel.visible]] for a one line field: newlines and tabs are written out too.
+pub fn visible_line(s: str) -> str {
+    visible(s).replace("\n", "<U+000A>").replace("\t", "<U+0009>")
+}

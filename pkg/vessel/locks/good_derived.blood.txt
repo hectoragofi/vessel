@@ -1,0 +1,7 @@
+namespace cmds
+
+@derive(vessel.Command)
+pub fn touch(path: str) -> bool needs { vessel.WriteFiles } fails { vessel.FileError } {
+    vessel.write_text(path, "touched")?
+    true
+}

@@ -1,0 +1,191 @@
+namespace vessel
+
+/// Device names Windows keeps for itself, with or without an extension.
+priv fn is_reserved(segment: str) -> bool {
+    let cut: u64 = segment.len()
+    for i in 0..segment.len() {
+        if segment.byte(i) == '.' {
+            cut = i
+            break
+        }
+    }
+    while cut > 0 && segment.byte(cut - 1) == ' ' { cut -= 1 }
+    let stem = segment[0..cut].clone()
+    for name in ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$", "CLOCK$$"] {
+        if std.text.eq_fold(stem, name) { return true }
+    }
+    if stem.len() < 4 || !stem.is_char_boundary(3) { return false }
+    let port = stem[0..3].clone()
+    if !std.text.eq_fold(port, "COM") && !std.text.eq_fold(port, "LPT") { return false }
+    let number = stem[3..stem.len()].clone()
+    for n in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if number == n { return true }
+    }
+    false
+}
+
+/// Why one name in a path is not allowed, if it isn't. `.` is dropped before this is asked.
+priv fn bad_segment(segment: str) -> Option<str> {
+    if segment == ".." { return .Some("`..` is not allowed") }
+    if segment.ends_with(".") || segment.ends_with(" ") { return .Some("a name ends in a dot or a space") }
+    if is_reserved(segment) { return .Some("a reserved device name") }
+    for i in 0..segment.len() {
+        let c = segment.byte(i)
+        if c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' {
+            return .Some("a character that names a stream or a pattern")
+        }
+    }
+    .None
+}
+
+priv fn names_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn has_drive(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':'
+        && ((path.byte(0) >= 'a' && path.byte(0) <= 'z') || (path.byte(0) >= 'A' && path.byte(0) <= 'Z'))
+}
+
+/// Splits a command's path into the app folder it is under and the names below it, from the text
+/// alone.
+priv fn under_root(mut s: Box_, path: str) -> (str, Vec<str>) fails { std.sys.IoError } {
+    if path.is_empty() { fail refuse(mut s, .OutsideScope, "empty path", path) }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 { fail refuse(mut s, .OutsideScope, "a control character", "path") }
+    }
+    let p = path.replace("\\", "/")
+    if p.starts_with("//") || p.starts_with("/??/") {
+        fail refuse(mut s, .OutsideScope, "network and device paths are not allowed", path)
+    }
+    let drive: bool = has_drive(p)
+    if drive && (p.len() < 3 || p.byte(2) != '/') {
+        fail refuse(mut s, .OutsideScope, "a path relative to a drive", path)
+    }
+    let absolute: bool = drive || p.starts_with("/")
+    let parts = names_of(p)
+    let root: str = ""
+    let skip: u64 = 0
+    if absolute {
+        let found: bool = false
+        for r in s.roots {
+            // `/x` and `C:/x` are different places even when their names match.
+            if has_drive(r) != drive { continue }
+            let base = names_of(r)
+            if base.len() > parts.len() { continue }
+            let same: bool = true
+            for i in 0..base.len() {
+                if key_of(s, base[i]) != key_of(s, parts[i]) { same = false }
+            }
+            if same && base.len() >= skip {
+                found = true
+                root = r.clone()
+                skip = base.len()
+            }
+        }
+        if !found { fail refuse(mut s, .OutsideScope, "outside the app's folders", path) }
+    } else {
+        root = s.roots[0].clone()
+    }
+    let rest: Vec<str> = []
+    for i in skip..parts.len() {
+        if bad_segment(parts[i]) is .Some(why) { fail refuse(mut s, .OutsideScope, why, path) }
+        rest.push(parts[i].clone())
+    }
+    (root, move rest)
+}
+
+/// The name `dir` already has for `name`, in the overlay or on disk. Refuses links, and names
+/// the disk answers to without listing (short names and the like).
+priv fn spelled(mut s: Box_, dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full: str = join(dir, name)
+    let k = key_of(s, full)
+    let recorded: str = ""
+    if s.nodes.get_view(k) is .Some(c) { recorded = c.path.clone() }
+    if !recorded.is_empty() { return leaf_of(recorded) }
+    if !std.sys.Fs.exists(dir)? { return name.clone() }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { return name.clone() }
+    let entries = std.sys.Fs.list(dir)?
+    let found: str = ""
+    for e in entries {
+        if e.name == name { found = e.name.clone() }
+    }
+    if found.is_empty() {
+        let want = key_of(s, name)
+        for e in entries {
+            if key_of(s, e.name) == want { found = e.name.clone() }
+        }
+    }
+    if found.is_empty() {
+        if std.sys.Fs.exists(full)? {
+            fail refuse(mut s, .OutsideScope, "another name for a file", full)
+        }
+        return name.clone()
+    }
+    for e in entries {
+        if e.name == found && e.kind is .Symlink {
+            fail refuse(mut s, .OutsideScope, "links are not allowed", full)
+        }
+    }
+    found
+}
+
+priv fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Turns what a command passed into the one absolute spelling the sandbox uses, or refuses it.
+priv fn locate(mut s: Box_, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.ready { fail refuse(mut s, .OutsideScope, "the app folder is missing", path) }
+    let (root, rest) = under_root(mut s, path)?
+    // The folder may have been swapped for a link since the call began.
+    let now: str = std.sys.Fs.resolve(root)?.replace("\\", "/")
+    if now != root { fail refuse(mut s, .OutsideScope, "the app folder moved", root) }
+    let at: str = root.clone()
+    for i in 0..rest.len() {
+        let name = spelled(mut s, at, rest[i])?
+        at = join(at, name)
+    }
+    at
+}
+
+/// The resolved folder at `root`, if it is one.
+priv fn real_dir(root: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let full = std.sys.Fs.resolve(root)?
+        if std.sys.Fs.stat(full)?.kind is .Dir { .Some(full.replace("\\", "/")) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Resolves the app folders when a call begins. One that isn't a real folder closes the call.
+priv fn open_roots(mut s: Box_) needs { std.sys.Fs } {
+    if s.ready { return }
+    let real: Vec<str> = []
+    for root in s.roots {
+        let .Some(found) = real_dir(root) else {
+            let _ = refuse(mut s, .OutsideScope, "the app folder is missing", root)
+            return
+        }
+        real.push(found)
+    }
+    if real.is_empty() {
+        let _ = refuse(mut s, .OutsideScope, "the app has no folder", "")
+        return
+    }
+    s.roots = move real
+    s.ready = true
+}
+
+priv fn below_root(s: Box_, path: str) -> str {
+    for root in s.roots {
+        let prefix: str = join(root, "")
+        if path.starts_with(prefix) { return path[prefix.len()..path.len()].clone() }
+    }
+    path.clone()
+}

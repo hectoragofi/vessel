@@ -1,0 +1,9 @@
+namespace cmds
+
+// The other way to the disk: C. A command package has no FFI, so this has to fail too.
+
+pub fn escape() needs { vessel.ReadFiles } {
+    provide { std.os.Libc } {
+        let _ = try std.os.mkdir_all("escaped")
+    }
+}

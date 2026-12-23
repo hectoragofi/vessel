@@ -1,0 +1,144 @@
+namespace vessel
+
+/// Why recorded changes were not applied.
+struct ApplyError {
+    code: ErrorCode
+    message: str
+}
+
+priv fn read_entry(path: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .Absent }
+    let kind = std.sys.Fs.stat(path)?.kind
+    if kind is .Dir { return .Dir }
+    if kind is .File { return .File(std.sys.Fs.read(path)?) }
+    fail std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+priv fn same_kind(a: Entry, b: Entry) -> bool {
+    match a {
+        .Absent => b is .Absent,
+        .Dir => b is .Dir,
+        .File(_) => b is .File(_),
+    }
+}
+
+priv fn want_of(c: Change, forward: bool) -> Entry {
+    if forward { c.after.clone() } else { c.before.clone() }
+}
+
+/// Removes what has to go before anything else can stand at `path`.
+priv fn clear(path: str, want: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = read_entry(path)?
+    if !(now is .Absent) && !same_kind(now, want) { std.sys.Fs.remove(path)? }
+}
+
+priv fn place(path: str, want: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if read_entry(path)? == want { return }
+    match want {
+        .Dir => std.sys.Fs.create_dir_mode(path, 493)?,
+        .File(bytes) => std.sys.Fs.write(path, bytes.clone())?,
+        .Absent => {}
+    }
+}
+
+/// Brings every changed path to its `after` (or `before`) state, stopping at the first failure:
+/// removals deepest first, then folders from the top, then files. `changes` is sorted by path.
+priv fn drive(changes: [Change], forward: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = changes.len()
+    for i in 0..n {
+        let j = n - 1 - i
+        clear(changes[j].path, want_of(changes[j], forward))?
+    }
+    for i in 0..n {
+        let want = want_of(changes[i], forward)
+        if want is .Dir { place(changes[i].path, want)? }
+    }
+    for i in 0..n {
+        let want = want_of(changes[i], forward)
+        if !(want is .Dir) { place(changes[i].path, want)? }
+    }
+}
+
+/// Puts back everything it can, one path at a time, and names what it couldn't.
+priv fn restore(changes: [Change]) -> Vec<str> needs { std.sys.Fs } {
+    let n: u64 = changes.len()
+    for i in 0..n {
+        let j = n - 1 - i
+        let _ = try clear(changes[j].path, changes[j].before.clone())
+    }
+    for i in 0..n {
+        if changes[i].before is .Dir { let _ = try place(changes[i].path, .Dir) }
+    }
+    for i in 0..n {
+        if !(changes[i].before is .Dir) { let _ = try place(changes[i].path, changes[i].before.clone()) }
+    }
+    let lost: Vec<str> = []
+    for i in 0..n {
+        let back: bool = try {
+            read_entry(changes[i].path)? == changes[i].before
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !back { lost.push(changes[i].path.clone()) }
+    }
+    lost
+}
+
+/// Whether the disk is still what the changes were made against.
+priv fn still_as_recorded(changes: [Change]) needs { std.sys.Fs, Session } fails { ApplyError } {
+    for c in changes {
+        let found: str = try {
+            Session.locate(c.path)?
+        } catch {
+            std.sys.IoError { .. } => fail ApplyError { code: .OutsideScope, message: "a path now leads elsewhere" },
+        }
+        let same: bool = try {
+            found == c.path && read_entry(c.path)? == c.before
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !same { fail ApplyError { code: .Stale, message: "a file changed since the preview" } }
+        // A folder that goes away may hold nothing the preview didn't show.
+        if c.before is .Dir && !(c.after is .Dir) {
+            let inside: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(c.path)?
+            } catch {
+                std.sys.IoError { .. } => fail ApplyError { code: .Stale, message: "a folder changed since the preview" },
+            }
+            for e in inside {
+                let path = "${c.path}/${e.name}"
+                let shown: bool = false
+                for other in changes {
+                    if other.path == path && other.after is .Absent { shown = true }
+                }
+                if !shown { fail ApplyError { code: .Stale, message: "a folder gained files since the preview" } }
+            }
+        }
+    }
+}
+
+/// Applies recorded changes, all or nothing. Call with the sandbox in `Host` mode.
+priv fn apply(changes: [Change]) needs { std.sys.Fs, Session } fails { ApplyError } {
+    still_as_recorded(changes)?
+    try {
+        drive(changes, true)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let lost = restore(changes)
+            let message: str = if lost.is_empty() {
+                "writing failed, nothing was changed"
+            } else {
+                "writing failed and these could not be restored: ${std.text.join(lost, ", ")}"
+            }
+            fail ApplyError { code: .Failed, message }
+        }
+    }
+}
+
+priv fn inverse(changes: [Change]) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for c in changes {
+        out.push(Change { path: c.path.clone(), before: c.after.clone(), after: c.before.clone() })
+    }
+    out
+}

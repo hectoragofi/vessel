@@ -1,0 +1,130 @@
+namespace vessel
+
+// Junctions don't exist in the in-memory disk, so these run on a real temporary folder.
+
+priv fn shell(words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("cmd")
+    cmd.args.push("/c")
+    for w in words { cmd.args.push(w.replace("/", "\\")) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn junction(link: str, target: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("cmd")
+    cmd.args.push("/c")
+    cmd.args.push("mklink")
+    cmd.args.push("/J")
+    cmd.args.push(link.replace("/", "\\"))
+    cmd.args.push(target.replace("/", "\\"))
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn reads(path: str) -> str needs { ReadFiles, Session } {
+    Session.begin(.Rehearse)
+    let got: str = try {
+        read_text(path)?
+    } catch {
+        FileError { .. } => "error",
+    }
+    let rec = Session.end()
+    if rec.violation is .Some(v) { v.code.text() } else { got }
+}
+
+priv fn make_tree(base: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let app = "$base/app"
+    let out = "$base/out"
+    std.sys.Fs.make_dir_all("$app/sub")?
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.write_text("$out/secret", "secret")?
+    std.sys.write_text("$app/sub/a", "a")?
+    std.sys.write_text("$app/a very long file name.txt", "long")?
+    std.sys.write_text("$app/é.txt", "accent")?
+    junction("$app/j", out)?
+    junction("$app/inner", "$app/sub")?
+}
+
+test "junctions and case on a real Windows folder" {
+    if std.os.target() is .Windows {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let tmp = std.test.TempDir.with_prefix("vessel-scope")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path().replace("\\", "/")
+            make_tree(base)?
+            let app = "$base/app"
+            let out = "$base/out"
+            provide { Files([app.clone()], true) } {
+                assert reads("sub/a") == "a"
+                assert reads("SUB\\A") == "a"
+                assert reads("É.TXT") == "accent"
+                assert reads("j/secret") == "outside_scope"
+                assert reads("J/secret") == "outside_scope"
+                assert reads("inner/a") == "outside_scope"
+                assert reads("sub/../j/secret") == "outside_scope"
+                assert reads("$out/secret") == "outside_scope"
+                assert reads("sub/a::$$DATA") == "outside_scope"
+                // The 8.3 short name, where the disk makes one.
+                let short: str = reads("AVERYL~1.TXT")
+                assert short == "outside_scope" || short == "error"
+                // A write can't go through a junction either.
+                Session.begin(.Rehearse)
+                assert (try write_text("j/new", "x")).is_err()
+                assert Session.end().changes.is_empty()
+                // The folder is swapped for a junction while a call runs.
+                Session.begin(.Rehearse)
+                shell(["move", app.clone(), "$base/moved"])?
+                junction(app, out)?
+                assert (try ReadFiles.read("secret")).is_err()
+                assert Session.end().violation.is_some()
+                shell(["rmdir", app.clone()])?
+                shell(["move", "$base/moved", app.clone()])?
+            }
+            assert !std.sys.Fs.exists("$out/new")?
+            assert std.sys.Fs.exists("$out/secret")?
+        }
+    } else {
+        // Junctions exist only on Windows.
+        assert !(std.os.target() is .Windows)
+    }
+}
+
+priv fn snapshot(app: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    files(app, mut out)?
+    out.sort()
+    std.text.join(out, " ").replace(app, "")
+}
+
+test "rehearse, approve, apply and undo on a real Windows folder" {
+    if std.os.target() is .Windows {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+            let tmp = std.test.TempDir.with_prefix("vessel-apply")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path().replace("\\", "/")
+            let app = "$base/app"
+            std.sys.Fs.make_dir_all("$app/sub")?
+            std.sys.write_text("$app/a.txt", "one")?
+            std.sys.write_text("$app/c.txt", "three")?
+            std.sys.write_text("$app/sub/b.txt", "two")?
+            std.sys.write_text("$base/audit.log", "")?
+            let before = snapshot(app)?
+            provide { Files([app.clone()], true) } {
+                provide { TestApp, Says(true) } {
+                    let server = Server.new("$base/audit.log")
+                    let r = send(mut server, bot(), "shuffle", "{}")
+                    assert snapshot(app)? == before
+                    let .Some(id) = r.approval else { return }
+                    let done = server.review(id)
+                    assert first(done).contains("vessel.changed")
+                    assert snapshot(app)? == "/a.txt=SECRET-BODY /moved.txt=two /new/ /new/deep/ /new/deep/n.txt=n"
+                    server.undo()?
+                    assert snapshot(app)? == before
+                }
+            }
+            let log = std.sys.Fs.read_text("$base/audit.log")?
+            assert log.lines().len() == 5
+        }
+    } else {
+        // Junctions exist only on Windows.
+        assert !(std.os.target() is .Windows)
+    }
+}

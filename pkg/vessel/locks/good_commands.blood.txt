@@ -1,0 +1,14 @@
+namespace cmds
+
+// A command package as an app would write it: caps [] and only Vessel's services.
+
+pub fn peek(path: str) -> bool needs { vessel.ReadFiles } fails { vessel.FileError } {
+    vessel.ReadFiles.exists(path)?
+}
+
+pub fn save(path: str, body: str) -> bool
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    let _ = vessel.ReadFiles.exists(path)?
+    vessel.write_text(path, body)?
+    true
+}

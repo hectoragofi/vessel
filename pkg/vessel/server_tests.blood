@@ -1,0 +1,249 @@
+namespace vessel
+
+test "reads run for everyone and write nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                assert first(send(mut server, .Ui, "read", r#"{"path":"a.txt"}"#)) == r#"{"v":1,"id":"r1","ok":true,"value":"one"}"#
+                assert first(send(mut server, bot(), "read", r#"{"path":"sub/b.txt"}"#)).contains("\"value\":\"two\"")
+                assert refused_as(send(mut server, bot(), "read", r#"{"path":"gone"}"#), "not_found")
+                assert refused_as(send(mut server, bot(), "read", r#"{"path":"../data/audit.log"}"#), "outside_scope")
+                assert tree() == start()
+            }
+        }
+    }
+}
+
+test "every refusal has its code and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                assert refused_as(send(mut server, bot(), "sneaky", "{}"), "denied")
+                assert refused_as(send(mut server, .Ui, "sneaky", "{}"), "denied")
+                assert refused_as(send(mut server, bot(), "nope", "{}"), "unknown_command")
+                assert refused_as(send(mut server, bot(), "save", r#"{"path":"a"}"#), "bad_args")
+                assert refused_as(send(mut server, .Ui, "strange", "{}"), "denied")
+                assert refused_as(send(mut server, .Unknown, "read", r#"{"path":"a.txt"}"#), "denied")
+                assert refused_as(send(mut server, .Ui, "escape", "{}"), "outside_scope")
+                assert refused_as(send(mut server, bot(), "escape", "{}"), "outside_scope")
+                // A command can't pass off a code of the core's, and its writes are dropped.
+                assert refused_as(send(mut server, .Ui, "half", "{}"), "failed")
+                assert server.pending.is_empty()
+                assert tree() == start()
+            }
+        }
+    }
+}
+
+test "commands that are not running on the sandbox are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { Unwired } {
+                let server = Server.new("/data/audit.log")
+                assert refused_as(send(mut server, .Ui, "noop", "{}"), "denied")
+            }
+        }
+    }
+}
+
+test "a write from the page runs at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let r = send(mut server, .Ui, "save", r#"{"path":"a.txt","body":"new"}"#)
+                assert first(r) == r#"{"v":1,"id":"r1","ok":true,"value":true}"#
+                assert r.messages.len() == 1
+                assert disk("/app/a.txt") == "new"
+            }
+        }
+    }
+}
+
+// Rule: agents can't approve anything, and nothing is applied without the owner.
+test "an agent's write waits, and only review applies the recorded bytes, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let r = send(mut server, bot(), "shuffle", "{}")
+                assert first(r).contains("\"code\":\"needs_approval\"")
+                assert first(r).contains("rename_from sub/b.txt")
+                let .Some(id) = r.approval else { return }
+                assert tree() == start()
+                let waiting: bool = match server.status(bot(), id) { .Some(s) => s.state == .Pending, .None => false }
+                assert waiting
+                assert server.status(.Agent("other"), id).is_none()
+                // No message can approve it.
+                assert refused_as(send(mut server, bot(), "approve", "{}"), "unknown_command")
+                assert refused_as(send(mut server, bot(), "vessel.approve", "{}"), "unknown_command")
+                assert refused_as(send(mut server, .Ui, "vessel.undo", "{}"), "unknown_command")
+                assert tree() == start()
+
+                provide { Says(true) } {
+                    let done = server.review(id)
+                    assert first(done) == r#"{"v":1,"event":"vessel.changed","data":{"paths":["a.txt","c.txt","moved.txt","new","new/deep","new/deep/n.txt","sub","sub/b.txt"]}}"#
+                    let after = tree()
+                    assert after == "/app/a.txt=SECRET-BODY /app/moved.txt=two /app/new/ /app/new/deep/ /app/new/deep/n.txt=n"
+                    put_disk("/app/a.txt", "later")?
+                    assert server.review(id).messages.is_empty()
+                    assert disk("/app/a.txt") == "later"
+                }
+                let finished: bool = match server.status(bot(), id) {
+                    .Some(s) => s.state == .Applied && s.value == "\"shuffled\"",
+                    .None => false,
+                }
+                assert finished
+            }
+        }
+    }
+}
+
+test "the owner sees the change and can say no" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let r = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x‮y"}"#)
+                let .Some(id) = r.approval else { return }
+                provide { Expects("a.txt", "x<U+202E>y") } { let _ = server.review(id) }
+                assert disk("/app/a.txt") == "x\u{202E}y"
+                let again = send(mut server, bot(), "save", r#"{"path":"c.txt","body":"z"}"#)
+                let .Some(no) = again.approval else { return }
+                provide { Says(false) } { assert server.review(no).messages.is_empty() }
+                assert disk("/app/c.txt") == "three"
+                let denied: bool = match server.status(bot(), no) { .Some(s) => s.state == .Denied, .None => false }
+                assert denied
+                provide { Says(true) } { assert server.review(no).messages.is_empty() }
+                assert disk("/app/c.txt") == "three"
+            }
+        }
+    }
+}
+
+test "a call from the page that needs approval waits, then gets its reply" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let r = send(mut server, .Ui, "wipe", "{}")
+                assert first(r) == r#"{"v":1,"event":"vessel.waiting","data":{"id":"r1"}}"#
+                assert r.messages.len() == 1
+                let .Some(id) = r.approval else { return }
+                assert disk("/app/sub/b.txt") == "two"
+                provide { Says(true) } {
+                    let done = server.review(id)
+                    assert done.messages.len() == 1
+                    assert first(done) == r#"{"v":1,"id":"r1","ok":true,"value":true}"#
+                }
+                assert disk("/app/sub/b.txt") == "<none>"
+                let again = send(mut server, .Ui, "wipe", "{}")
+                let .Some(second) = again.approval else { return }
+                std.sys.Clock.Test.advance(std.time.seconds(600))
+                assert first(server.expire()).contains("\"id\":\"r1\",\"ok\":false,\"error\":{\"code\":\"denied\"")
+                provide { Says(true) } { assert server.review(second).messages.is_empty() }
+            }
+        }
+    }
+}
+
+/// Agrees, but only after the given time has passed.
+priv layer Slow(move seconds: i64): Approver needs { std.sys.Clock.TestControl } {
+    fn ask(request: ApprovalView) -> bool {
+        std.sys.Clock.Test.advance(std.time.seconds(seconds))
+        true
+    }
+}
+
+test "an approval expires after ten minutes, also while the dialog is open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let r = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x"}"#)
+                let .Some(id) = r.approval else { return }
+                std.sys.Clock.Test.advance(std.time.seconds(600))
+                provide { Says(true) } { let _ = server.review(id) }
+                assert disk("/app/a.txt") == "one"
+                let expired: bool = match server.status(bot(), id) { .Some(s) => s.state == .Expired, .None => false }
+                assert expired
+
+                let open = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x"}"#)
+                let .Some(slow) = open.approval else { return }
+                provide { Slow(600) } { let _ = server.review(slow) }
+                assert disk("/app/a.txt") == "one"
+
+                let quick = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x"}"#)
+                let .Some(ok) = quick.approval else { return }
+                provide { Slow(599) } { let _ = server.review(ok) }
+                assert disk("/app/a.txt") == "x"
+            }
+        }
+    }
+}
+
+test "files that changed since the preview give stale and nothing is applied" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                // Edited, and a new file in a folder that the change removes.
+                for round in 0..2 {
+                    let r = send(mut server, bot(), "shuffle", "{}")
+                    let .Some(id) = r.approval else { return }
+                    let path: str = if round == 0 { "/app/c.txt" } else { "/app/sub/late.txt" }
+                    put_disk(path, "meanwhile")?
+                    let before = tree()
+                    provide { Says(true) } { let _ = server.review(id) }
+                    assert tree() == before
+                    let stale: bool = match server.status(bot(), id) { .Some(s) => s.state == .Stale, .None => false }
+                    assert stale
+                    put_disk("/app/c.txt", "three")?
+                }
+            }
+        }
+    }
+}
+
+test "saving with a base_hash fails with stale or not_found" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                let good = hash_bytes(std.bytes.of_str("one").view_of())
+                let args = "{\"path\":\"a.txt\",\"body\":\"two\",\"base_hash\":\"$good\"}"
+                assert first(send(mut server, .Ui, "save_checked", args)).contains("\"ok\":true")
+                assert refused_as(send(mut server, .Ui, "save_checked", args), "stale")
+                let gone = "{\"path\":\"gone\",\"body\":\"two\",\"base_hash\":\"$good\"}"
+                assert refused_as(send(mut server, .Ui, "save_checked", gone), "not_found")
+            }
+        }
+    }
+}
+
+test "the queue of waiting approvals has a limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log")
+                for _ in 0..MAX_PENDING {
+                    assert send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x"}"#).approval.is_some()
+                }
+                assert refused_as(send(mut server, bot(), "save", r#"{"path":"a.txt","body":"x"}"#), "failed")
+            }
+        }
+    }
+}

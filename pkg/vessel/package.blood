@@ -1,0 +1,8 @@
+/// Vessel core: protocol, gate, overlay file system, approvals, undo and audit log.
+/// Pure Blood, no FFI.
+Package {
+    name: "vessel"
+    src: "."
+    deps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

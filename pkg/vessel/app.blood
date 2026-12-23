@@ -1,0 +1,46 @@
+namespace vessel
+
+/// An app's commands, as the core runs them. Provide the layer inside [[vessel.Files]]:
+///
+/// ```blood
+/// provide { vessel.Files([folder], true) } { provide { notes.App } { .. } }
+/// ```
+pub service App {
+    fn commands() -> Vec<Spec>;
+    /// Implement as `vessel.prove()`. The core refuses every call unless this reaches its files.
+    fn probe();
+    /// Runs one command: the generated `invoke`. `args` already matches the command's schema.
+    fn run(name: str, args: str) -> Reply;
+}
+
+/// Shows the core that the app's `vessel.ReadFiles` is the one it controls.
+pub fn prove() needs { ReadFiles } {
+    let _ = ReadFiles.exists(PROBE) ?? false
+}
+
+/// The hash the core and `base_hash` arguments use. BLAKE3, which in Blood is unaudited: it
+/// detects changes here and nothing should treat it as a security proof.
+pub fn hash_bytes(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in std.hash.blake3(bytes) {
+        let n = b.to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+/// One text argument out of the `args` a command was handed.
+pub fn arg_text(args: str, name: str) -> str fails { FileError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(args)?
+    } catch {
+        std.json.Bad { .. } => fail FileError { code: .BadArgs, message: "`args` is not JSON" },
+    }
+    let root = doc.root()
+    if root.get(name) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fail FileError { code: .BadArgs, message: "missing text argument `$name`" }
+}

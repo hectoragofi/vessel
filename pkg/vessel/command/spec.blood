@@ -1,0 +1,29 @@
+namespace vessel
+
+/// What `@derive(vessel.Command)` knows about a command. `<name>_spec()` answers it.
+pub struct Spec {
+    /// Namespace, dot, function: `notes.save`.
+    pub name: str
+    pub risk: vessel.Risk
+    /// The services in `needs`, in the order written.
+    pub services: Vec<str>
+    /// JSON schema of the arguments object.
+    pub args_schema: str
+    /// JSON schema of the result.
+    pub result_schema: str
+    /// The TypeScript types of the arguments and the result, for the command map.
+    pub ts_args: str
+    pub ts_value: str
+}
+
+/// What `<name>_call(json)` answers. The codes are the wire protocol's.
+@derive(std.Eq)
+pub enum Reply {
+    Ok { json: str }
+    Failed { code: vessel.ErrorCode, message: str }
+}
+
+/// The reply for a name the generated `invoke` doesn't know.
+pub fn unknown_command() -> vessel.Reply {
+    .Failed { code: .UnknownCommand, message: "unknown command" }
+}
