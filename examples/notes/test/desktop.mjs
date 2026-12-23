@@ -393,7 +393,7 @@ await section('first start and the page', async () => {
   id = await bot.save('Meeting.md', meeting.replace('number 3\n', 'number 3 (moved to Monday)\n').replace('number 50\n', 'number 50 (dropped)\n'))
   let big = await approval()
   await shot('approve-long')
-  const corner = w => [w.r - 2, w.b - 2]
+  const corner = w => hmust('grip', w.hwnd).split('\t').map(Number)
   hmust('drag', ...corner(big), big.l + 100, big.t + 100)
   big = await approval()
   const dpi = big.dpi / 96
@@ -509,7 +509,10 @@ async function look(label, { watch = false, menu = false, message = false, readi
   await approval()
   await shot(`${label}-approve-delete`, 1200)
   const open1 = await approval()
-  hmust('drag', open1.r - 2, open1.b - 2, open1.l + 50, open1.t + 50)
+  hmust('drag', ...hmust('grip', open1.hwnd).split('\t').map(Number), open1.l + 50, open1.t + 50)
+  const small = await approval()
+  check(`${label}: it stops at the smallest size`, Math.abs(small.r - small.l - 6 * small.dpi / 96 * 100) <= 24,
+    `${small.r - small.l}x${small.b - small.t} at ${small.dpi} dpi`)
   await shot(`${label}-approve-smallest`)
   key('escape')
   await noApproval()

@@ -75,15 +75,19 @@ jobs:
         shell: pwsh
         run: |
           $work = "$env:RUNNER_TEMP\hidden"
-          New-Item -ItemType Directory -Force "$work\web", "$work\data", "$work\out" | Out-Null
+          New-Item -ItemType Directory -Force "$work\web", "$work\data", "$work\data-dev", "$work\out" | Out-Null
           Copy-Item pkg\vessel_win\test\web\* "$work\web" -Recurse
           Set-Content "$work\secret.txt" 'TOPSECRET' -NoNewline
-          $server = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-File', "$PWD\pkg\vessel_win\test\serve.ps1", '-Root', "$work\web", '-Port', '5173', '-Seconds', '120'
+          $server = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-File', "$PWD\pkg\vessel_win\test\serve.ps1", '-Root', "$work\web", '-Port', '5173', '-Seconds', '600'
           Start-Sleep 3
-          & pkg\vessel_win\build\hidden\hidden.exe "$work\web" "$work\data" "$work\out" http://localhost:5173/
-          $code = $LASTEXITCODE
+          $failed = 0
+          # The released way, then the page served as `vessel dev` serves it.
+          & pkg\vessel_win\build\hidden\hidden.exe "$work\web" "$work\data" "$work\out"
+          if ($LASTEXITCODE -ne 0) { $failed = 1 }
+          & pkg\vessel_win\build\hidden\hidden.exe "$work\web" "$work\data-dev" "$work\out" http://localhost:5173/
+          if ($LASTEXITCODE -ne 0) { $failed = 1 }
           Stop-Process $server -ErrorAction SilentlyContinue
-          exit $code
+          exit $failed
       - name: vessel new, dev, build and doctor
         if: success() || failure()
         run: node cli/tests/app.mjs "$RUNNER_TEMP/new-app" "$RUNNER_TEMP/mcp"

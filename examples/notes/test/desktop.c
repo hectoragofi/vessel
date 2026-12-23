@@ -13,6 +13,7 @@
  *   desktop uia <hwnd>                     what a screen reader is told, as a tree
  *   desktop menu <words>                   the centre of an item of the open menu
  *   desktop caption <hwnd>                 centres of the title bar and of the close button
+ *   desktop grip <hwnd>                    where its bottom right corner is dragged by
  *   desktop tidy                           minimises the windows that are already there
  *   desktop theme light|dark / contrast on|off / scale <steps>
  */
@@ -490,6 +491,10 @@ int wmain(int argc, wchar_t **argv) {
         return menu(argv[2]);
     } else if (!wcscmp(what, L"caption") && w) {
         return caption(w);
+    } else if (!wcscmp(what, L"grip") && w) {
+        RECT r;
+        if (!GetWindowRect(w, &r)) return 1;
+        printf("%ld\t%ld\n", r.right - 3, r.bottom - 3);
     } else if (!wcscmp(what, L"theme") && argc > 2) {
         theme(!wcscmp(argv[2], L"dark"));
     } else if (!wcscmp(what, L"contrast") && argc > 2) {

@@ -78,7 +78,7 @@ static FARPROC entry(const wchar_t *dll, const char *name) {
 }
 
 /* Version 6 of the common controls, for flat scroll bars, without asking apps for a manifest. */
-static HANDLE modern_controls(void) {
+HANDLE va_modern_controls(void) {
     static HANDLE context = INVALID_HANDLE_VALUE;
     static bool tried;
     if (!tried) {
@@ -172,7 +172,6 @@ static void layout(HWND hwnd) {
     int foot = h - S(16) - S(38);
     MoveWindow(yes, w - m + S(3) - yes_w, foot, yes_w, S(40), TRUE);
     MoveWindow(no, w - m + S(3) - yes_w - S(4) - no_w, foot, no_w, S(40), TRUE);
-    MoveWindow(item(hwnd, ID_MORE), m - S(3), foot, w - 2 * m - yes_w - no_w - S(12), S(40), TRUE);
 
     bool several = bar != 0;
     int ids[] = {ID_WHERE, ID_PREVIOUS, ID_NEXT};
@@ -216,6 +215,15 @@ static void look(HWND hwnd) {
     }
     GetWindowTextW(more, old, 128);
     if (wcscmp(old, text)) SetWindowTextW(more, text);
+    if (*text) {
+        UINT dpi = shown.fonts.dpi;
+        RECT c;
+        GetClientRect(hwnd, &c);
+        MoveWindow(more, VD(MARGIN, dpi) - VD(11, dpi), c.bottom - VD(54, dpi),
+                   text_width(shown.fonts.note_strong, text) + VD(22, dpi), VD(40, dpi), TRUE);
+    } else if (GetFocus() == more) {
+        SetFocus(item(hwnd, ID_DENY));
+    }
     ShowWindow(more, *text ? SW_SHOWNA : SW_HIDE);
 
     if (files < 2) return;
@@ -273,6 +281,18 @@ static LRESULT CALLBACK list_proc(HWND list, UINT msg, WPARAM wp, LPARAM lp) {
     bool moves = msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN;
     if (moves) shown.stepped = false;
     LRESULT result = CallWindowProcW(base, list, msg, wp, lp);
+    if (msg == WM_SIZE) {
+        RECT in;
+        GetClientRect(list, &in);
+        if (CallWindowProcW(base, list, LVM_GETCOLUMNWIDTH, 0, 0) != in.right)
+            CallWindowProcW(base, list, LVM_SETCOLUMNWIDTH, 0, in.right);
+    }
+    /* reached with the keyboard, the list shows where it is */
+    if (msg == WM_SETFOCUS && CallWindowProcW(base, list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_FOCUSED) < 0) {
+        LVITEMW first = {.state = LVIS_FOCUSED | LVIS_SELECTED, .stateMask = LVIS_FOCUSED | LVIS_SELECTED};
+        WPARAM top = (WPARAM)CallWindowProcW(base, list, LVM_GETTOPINDEX, 0, 0);
+        CallWindowProcW(base, list, LVM_SETITEMSTATE, top, (LPARAM)&first);
+    }
     if ((moves || msg == WM_PAINT) && shown.hwnd && !shown.looking) {
         shown.looking = true;
         PostMessageW(shown.hwnd, WM_LOOK, 0, 0);
@@ -502,10 +522,11 @@ static bool control(HWND parent, const wchar_t *cls, const char *text, DWORD sty
                            (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL) != NULL;
 }
 
-/* Creation order is the Tab order (Deny first), and the note before the list is its label. */
+/* Creation order is the Tab order (Deny first) and the order a screen reader goes in, and the note
+ * before the list is its label. */
 static bool controls(HWND hwnd, const vm *v) {
     ULONG_PTR cookie = 0;
-    HANDLE context = modern_controls();
+    HANDLE context = va_modern_controls();
     bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
     typedef BOOL(WINAPI * init_fn)(const INITCOMMONCONTROLSEX *);
     HMODULE library = LoadLibraryW(L"comctl32.dll");
@@ -514,6 +535,7 @@ static bool controls(HWND hwnd, const vm *v) {
     if (init) init(&classes);
     const DWORD button = BS_OWNERDRAW | WS_TABSTOP, words = SS_NOPREFIX | SS_EDITCONTROL;
     bool ok =
+        control(hwnd, L"STATIC", vm_sentence(v), words, ID_SENTENCE) &&
         control(hwnd, L"BUTTON", "Deny", button, ID_DENY) &&
         control(hwnd, L"BUTTON", vm_action(v), button | WS_DISABLED, ID_APPROVE) &&
         control(hwnd, L"STATIC", vm_note(v), words, ID_NOTE) &&
@@ -521,7 +543,6 @@ static bool controls(HWND hwnd, const vm *v) {
                 LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_NOCOLUMNHEADER | LVS_SINGLESEL |
                     LVS_SHOWSELALWAYS | WS_TABSTOP, ID_LIST) &&
         control(hwnd, L"BUTTON", "", button, ID_MORE) &&
-        control(hwnd, L"STATIC", vm_sentence(v), words, ID_SENTENCE) &&
         control(hwnd, L"STATIC", "", words, ID_WHERE) &&
         control(hwnd, L"BUTTON", "Previous file", button, ID_PREVIOUS) &&
         control(hwnd, L"BUTTON", "Next file", button, ID_NEXT);

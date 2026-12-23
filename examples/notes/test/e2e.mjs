@@ -10,6 +10,7 @@ import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
+import { allowDebugPort } from './debug-port.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '..', '..', '..')
@@ -92,7 +93,10 @@ const read = (f, name) => existsSync(file(f, name)) ? readFileSync(file(f, name)
 async function start(f, { args = [], drive = true, page = true } = {}) {
   const env = { ...process.env }
   let port
-  if (drive) env.VESSEL_TEST_DEBUG_PORT = String(port = await freePort())
+  if (drive) {
+    env.VESSEL_TEST_DEBUG_PORT = String(port = await freePort())
+    allowDebugPort('notes.exe', port)
+  }
   // A killed app leaves its endpoint file behind; a new one is waited for.
   if (!drive && page) rmSync(join(f.state, 'mcp-endpoint'), { force: true })
   const started = Date.now()
