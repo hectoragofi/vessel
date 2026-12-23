@@ -34,7 +34,7 @@ Update this section only with results that were actually run.
   Rerun by the manager. No kill happened to land after a change was finished, so only the simulated tests cover that.
 
 - 23 Dec 2026, Windows host: 2243 checks without a window and 111 with hidden windows pass, rerun by the manager.
-  Windows Sandbox doesn't start on this PC, so nobody has seen it on a real screen yet.
+  Windows Sandbox doesn't start on this PC, so the real screen had to wait for GitHub's runner (below).
 
 - 23 Dec 2026, notes app: window, core, generated commands, page and agent access joined in `examples/notes`.
   `examples/notes/test/e2e.mjs` passes 26 checks, twice in a row, with a real MCP client, real files and 12 kills.
@@ -46,9 +46,12 @@ Update this section only with results that were actually run.
   to make and about 23 s to build the first time. A Blood change under `vessel dev` takes about 20 s, a page change
   well under a second.
 
-Open: nobody has seen it on a real screen. Reads by an agent aren't limited in number, so they can grow the audit log
+- 23 Dec 2026, real screen: `.github/workflows/ci.yml` runs every suite on GitHub's clean Windows Server 2025 runner, and
+  `examples/notes/test/desktop.mjs` drives the released app there with a real mouse and keyboard, in light, dark, 150 %
+  and high contrast. All jobs pass. The manager read the changes and looked at the pictures.
+
+Open: not tried on a clean Windows 10 or 11, a second monitor or with a screen reader speaking. Reads by an agent aren't limited in number, so they can grow the audit log
 without end. The owner can only undo the newest agent change from the menu; there is no history list yet.
-No clean PC was tried.
 
 Rules added while joining the parts:
 
