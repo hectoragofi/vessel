@@ -102,8 +102,9 @@ most 30 days, and "Clear history" deletes it. The page and agents can't open or 
 ## Limits on agents, and the logs
 
 A connection can make 300 calls at once and then 5 a second; all connections together 600 and then
-10 a second. An agent at work doesn't get near that. A call over the limit isn't run, and the reply
-says when to try again. The app also answers agents in slices of about 10 ms, so the page stays
+10 a second. So an agent can read a folder of a few hundred files at once; a larger one goes on at
+5 a second after the first 300. A call over the limit isn't run, and the reply says when to try
+again. While one agent floods the app, the others share the same total and can be told to wait too. The app also answers agents in slices of about 10 ms, so the page stays
 responsive while one floods it.
 
 The logs are in the app's state folder and are rotated by size, so they stay bounded:
@@ -157,6 +158,7 @@ Safety:
 
 Behaviour:
 
+- The history window hasn't been tried with a screen reader speaking.
 - The limits count calls, not their size. One very slow read still makes the page wait for it.
 - Refused reads are only in their own log, where enough of them push out older ones.
 - Waiting approvals are lost on restart; the agent has to ask again.

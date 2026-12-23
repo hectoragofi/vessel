@@ -220,9 +220,20 @@ async function floodOfReads() {
     return { median: times[30].toFixed(1), p95: times[57].toFixed(1), max: times[59].toFixed(1) }
   })
   const logs = () => readdirSync(f.state).filter(n => n.startsWith('audit')).map(n => `${n}=${statSync(join(f.state, n)).size}`).join(' ')
+  // An agent at work reads every note once and is never turned away.
+  const reader = await agent(f, 'reader')
+  const list = await reader.call('notes-list')
+  assert.ok(!list.error, list.text)
+  for (let i = 0; i < 50; i++) {
+    const r = await reader.call('notes-read', { path: `note ${i}.md` })
+    assert.ok(!r.error, r.text)
+  }
+  await reader.close()
+  ok('an agent reads the list and all 50 notes without meeting the limit')
   console.log('      page round trip, ms, idle:', JSON.stringify(await latency()))
   const bots = [await agent(f, 'flood one'), await agent(f, 'flood two'), await agent(f, 'flood three')]
   let flooding = true, sent = 0, ran = 0, limited = 0, said = ''
+  const began = Date.now()
   const workers = bots.flatMap(bot => Array.from({ length: 16 }, async () => {
     while (flooding) {
       const r = await bot.call('notes-list'); sent++
@@ -233,13 +244,18 @@ async function floodOfReads() {
   console.log('      page round trip, ms, flood (first burst):', JSON.stringify(await latency()))
   const sustained = await latency()
   console.log('      page round trip, ms, flood (sustained):', JSON.stringify(sustained))
+  // A slow machine takes longer to use up the calls: flood on until the limit is met.
+  await until('the flood meets the limit', () => limited > 0, 300000)
+  const refusing = await latency()
+  console.log('      page round trip, ms, flood (limit reached):', JSON.stringify(refusing))
   flooding = false
   await Promise.all(workers)
   console.log(`      flood: ${sent} calls, ${ran} ran, ${limited} refused; logs: ${logs()}`)
   if (said) console.log(`      refusal: ${said}`)
   for (const b of bots) await b.close()
   await stop(app)
-  assert.ok(limited > 0 && ran <= 650, `the flood was limited: ${ran} ran, ${limited} refused`)
+  const allowed = 600 + 10 * Math.ceil((Date.now() - began) / 1000)
+  assert.ok(limited > 0 && ran <= allowed, `the flood was limited: ${ran} ran of at most ${allowed}, ${limited} refused`)
   assert.match(said, /^rate_limited: too many calls, so this one was not run\. Try again in \d+ seconds?\.$/)
   const main = readFileSync(join(f.state, 'audit.log'), 'utf8')
   assert.ok(!main.split('\n').some(l => l.includes('"caller":"agent:') && l.includes('"decision":"ran"')), 'agent reads stay out of the log of changes')

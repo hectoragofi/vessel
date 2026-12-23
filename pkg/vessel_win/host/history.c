@@ -670,9 +670,23 @@ static bool create(void) {
     return true;
 }
 
+#ifndef VESSEL_TEST_HIDDEN
+/* Keeps a window off the screen while it is visible but not yet painted. */
+static void cloak(BOOL on) {
+    typedef HRESULT(WINAPI * attribute_fn)(HWND, DWORD, LPCVOID, DWORD);
+    attribute_fn attribute = (attribute_fn)(void *)vw_entry(L"dwmapi.dll", "DwmSetWindowAttribute");
+    if (attribute) attribute(shown.hwnd, 13 /* DWMWA_CLOAK */, &on, sizeof on);
+}
+#endif
+
 static void front(void) {
 #ifndef VESSEL_TEST_HIDDEN
+    /* A new window would be white until the loop gets to its painting: paint it first. */
+    bool fresh = !IsWindowVisible(shown.hwnd);
+    if (fresh) cloak(TRUE);
     ShowWindow(shown.hwnd, IsIconic(shown.hwnd) ? SW_RESTORE : SW_SHOW);
+    RedrawWindow(shown.hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    if (fresh) cloak(FALSE);
     SetForegroundWindow(shown.hwnd);
     SetFocus(shown.count ? item(ID_ENTRIES) : shown.hwnd);
 #endif

@@ -794,6 +794,10 @@ static int tell_history(const char *request) {
     return vessel_win_history((const uint8_t *)request, strlen(request)) ? errno : 0;
 }
 
+/* Windows may activate the window at any moment, which asks for a refresh. Skipped unless a check
+ * is about just that. */
+static bool want_refresh;
+
 /* The next thing the window asked for, or "" if nothing comes. */
 static const char *wait_asked(void) {
     static char got[512];
@@ -807,6 +811,10 @@ static const char *wait_asked(void) {
             if (n < 0) return got;
             if (kind == VESSEL_WIN_HISTORY) {
                 snprintf(got, sizeof got, "%.*s", (int)n, (char *)one);
+                if (!want_refresh && !strcmp(got, "{\"do\":\"refresh\",\"id\":\"\"}")) {
+                    got[0] = 0;
+                    continue;
+                }
                 break;
             }
         }
@@ -940,6 +948,11 @@ static void test_history(void) {
     CHECK(part_shown(H_EMPTY) && !part_shown(H_ENTRIES) && !part_shown(H_UNDO) && !part_shown(H_CLEAR),
           "empty: a quiet note and nothing to press");
     CHECK(IsWindowEnabled(vwt_window()), "the app window stays usable");
+    wait_asked();
+    want_refresh = true;
+    SendMessageW(w, WM_ACTIVATE, WA_ACTIVE, 0);
+    CHECK(asked_for("refresh", ""), "coming back to it asks what changed");
+    want_refresh = false;
 
     r = history_json(false, three, 3, THREE_FILES, "3-1", DIFF_3, "");
     CHECK(tell_history(r) == 0 && vwt_history() == w, "an open window is brought up to date");
