@@ -313,7 +313,7 @@ static void test_queue(void) {
 /* ---- the approval window's model: diff, folding, wording, long content ---- */
 
 static vm *model(const vt_change *c, size_t n, bool preview, bool page, const char *caller) {
-    vm_input in = {caller, "notes.save", "", "{}", c, n, preview, page};
+    vm_input in = {caller, "notes.save", "", "{}", c, n, preview, page, false};
     return vm_build(&in);
 }
 

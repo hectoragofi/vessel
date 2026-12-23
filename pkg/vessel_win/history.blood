@@ -156,6 +156,8 @@ fn asked_history(mut view: HistoryView, mut server: vessel.Server, action: str, 
     -> Vec<str> needs { Native, std.sys.Fs, std.sys.Clock, vessel.Session } {
     let page: Vec<str> = []
     if action == "open" {
+        // A newly opened window starts at the newest change.
+        view.picked = ""
         view.has = ""
         view.notice = ""
         present(mut view, mut server, true)

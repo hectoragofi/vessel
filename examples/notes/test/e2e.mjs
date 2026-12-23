@@ -182,13 +182,13 @@ const history = app => {
   return { hwnd, visible: visible === '1', rows: +rows, diff: +diff, undo: undo === '1', sentence, state, notice,
     shows: id => parts.trim().split(' ').includes(String(id)) }
 }
-const seen = (app, what, probe) => until(`history window: ${what}`, () => { const h = history(app); return h && probe(h) ? h : null })
+const historyShows = (app, what, probe) => until(`history window: ${what}`, () => { const h = history(app); return h && probe(h) ? h : null })
 const openHistory = async app => {
   assert.equal(tool('history-open', app.pid).status, 0)
-  return seen(app, 'open', () => true)
+  return historyShows(app, 'open', () => true)
 }
 const key = (app, id, k) => assert.equal(tool('key', history(app).hwnd, id, k).status, 0)
-const listed = (app, text) => seen(app, `selected ${text}`, h => h.sentence.includes(text) && h.diff > 0)
+const listed = (app, text) => historyShows(app, `selected ${text}`, h => h.sentence.includes(text) && h.diff > 0)
 /** An agent's save, approved. */
 async function approved(app, bot, path, body) {
   const id = await bot.save(path, body)
@@ -445,7 +445,7 @@ try {
   await approved(app, bot, 'ideas.md', '# Ideas\n\n- one\n- two\n')
   await approved(app, bot, 'plan.md', '# Plan\n')
   await approved(app, bot, 'log.md', '# Log\n\nwalked\n')
-  h = await seen(app, 'three changes', h => h.rows === 3)
+  h = await historyShows(app, 'three changes', h => h.rows === 3)
   assert.equal(h.sentence, 'claude: Changed ideas.md')
   ok('history: an open window follows approvals and keeps what was selected')
   key(app, ID.entries, 'up')
@@ -458,7 +458,7 @@ try {
   key(app, ID.undo, 'space')
   await onDisk(f, 'plan.md', null)
   assert.equal(read(f, 'log.md'), '# Log\n\nwalked\n')
-  h = await seen(app, 'two changes', h => h.rows === 2)
+  h = await historyShows(app, 'two changes', h => h.rows === 2)
   await until('the page dropped the note', async () => !(await titles(app)).includes('Plan'))
   ok('history: undoes the middle of three changes, and the page is told')
 
@@ -466,7 +466,7 @@ try {
   h = await listed(app, 'Changed ideas.md')
   // The list was made before the edit: the press is what finds out.
   if (h.undo) key(app, ID.undo, 'space')
-  h = await seen(app, 'refused', h => !h.undo && h.state.includes('ideas.md changed since'))
+  h = await historyShows(app, 'refused', h => !h.undo && h.state.includes('ideas.md changed since'))
   await sleep(300)
   assert.equal(read(f, 'ideas.md'), 'edited by someone else\n')
   assert.equal(h.rows, 2)
@@ -484,15 +484,15 @@ try {
   app = await start(f)
   assert.equal(history(app), null)
   h = await openHistory(app)
-  h = await seen(app, 'two after a restart', h => h.rows === 2 && h.diff > 0)
+  h = await historyShows(app, 'two after a restart', h => h.rows === 2 && h.diff > 0)
   assert.equal(h.sentence, 'claude: Changed log.md')
   assert.ok(h.undo)
   ok('history: it is all there after a restart')
   key(app, ID.clear, 'space')
-  h = await seen(app, 'asks first', h => h.shows(ID.forget))
+  h = await historyShows(app, 'asks first', h => h.shows(ID.forget))
   assert.equal(h.rows, 2)
   key(app, ID.forget, 'space')
-  h = await seen(app, 'empty', h => h.rows === 0 && h.shows(ID.empty))
+  h = await historyShows(app, 'empty', h => h.rows === 0 && h.shows(ID.empty))
   assert.deepEqual(readdirSync(join(f.state, 'history')), [])
   key(app, ID.entries, 'escape')
   await until('closed', () => history(app) === null)
