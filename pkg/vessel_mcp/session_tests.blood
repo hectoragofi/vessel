@@ -268,3 +268,34 @@ test "a name is reduced to plain characters" {
     assert clean_name("‮") == "unnamed"
     assert clean_name("   ") == "unnamed"
 }
+
+test "a connection that reads without end is told when to try again, and another still works" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                let load: str = call_line(1, "notes-load", r#"{"path":"a.md"}"#)
+                for i in 0..vessel.CONNECTION_BURST {
+                    assert tell(mut client, mut server, load).reply.contains("\"isError\":false")
+                }
+                for i in 0..50 {
+                    let got = tell(mut client, mut server, load).reply
+                    assert got.contains("rate_limited") && got.contains("Try again in 1 second.")
+                }
+                // A change isn't run either, and nothing waits for the owner.
+                assert tell(mut client, mut server, save_a()).approval is .None
+                assert disk_a() == "old"
+                let other = Client.new()
+                let _ = tell(mut other, mut server, hello("other"))
+                assert tell(mut other, mut server, load).reply.contains("\"isError\":false")
+                let refused: str = std.sys.Fs.read_text("/data/audit-refused.log")?
+                assert refused.split("rate_limited").len() == 2
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                assert tell(mut client, mut server, load).reply.contains("\"isError\":false")
+            }
+        }
+    }
+}

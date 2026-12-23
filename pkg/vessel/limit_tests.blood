@@ -1,0 +1,107 @@
+namespace vessel
+
+// How much an agent can read, and what that does to the logs.
+
+priv fn read_a(mut server: Server, caller: Caller) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let _ = send(mut server, caller, "read", r#"{"path":"a.txt"}"#)
+}
+
+priv fn saved_logs() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/data")).ok() ?? []
+    for e in entries {
+        if e.name.starts_with("audit") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+test "an agent's reads are logged apart from changes and refused reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                read_a(mut server, bot())
+                let _ = send(mut server, bot(), "read", r#"{"path":"../x"}"#)
+                let r = send(mut server, bot(), "shuffle", "{}")
+                if r.approval is .Some(id) { let _ = server.answer(id, false) }
+                let main = disk("/data/audit.log")
+                assert !main.contains("\"ran\"") && !main.contains("outside_scope")
+                assert main.contains("\"waiting\"") && main.contains("\"denied\"")
+                assert disk("/data/audit-reads.log").contains("\"decision\":\"ran\"")
+                assert disk("/data/audit-refused.log").contains("outside_scope")
+            }
+        }
+    }
+}
+
+test "a flood of reads rotates its own log and leaves the changes in theirs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                server.limit_logs(600)
+                let _ = send(mut server, .Ui, "save", r#"{"path":"kept.txt","body":"x"}"#)
+                let changes = disk("/data/audit.log")
+                for i in 0..200 {
+                    read_a(mut server, bot())
+                    let _ = send(mut server, bot(), "read", r#"{"path":"../x"}"#)
+                }
+                assert disk("/data/audit.log") == changes
+                let names = std.text.join(saved_logs(), " ")
+                assert names == "audit-reads.log audit-reads.log.1 audit-reads.log.2 audit-refused.log audit-refused.log.1 audit-refused.log.2 audit.log"
+                for name in saved_logs() { assert disk("/data/$name").len() <= 600 }
+            }
+        }
+    }
+}
+
+test "the log of changes keeps a fixed number of old files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                server.limit_logs(600)
+                for i in 0..40 {
+                    let _ = send(mut server, .Ui, "save", "{\"path\":\"k.txt\",\"body\":\"$i\"}")
+                }
+                let names = std.text.join(saved_logs(), " ")
+                assert names == "audit.log audit.log.1 audit.log.2 audit.log.3 audit.log.4"
+                assert disk("/data/audit.log").contains("applied")
+            }
+        }
+    }
+}
+
+/// How many calls are let through before one is told to wait, and for how long.
+priv fn drain(mut server: Server, mut own: Budget) -> (u64, u64) needs { std.sys.Clock } {
+    let n: u64 = 0
+    loop {
+        let wait = server.admit(mut own)
+        if wait > 0 || n > 10_000 { return (n, wait) }
+        n += 1
+    }
+    (n, 0)
+}
+
+test "a connection gets a burst and then a steady rate, and there is a limit over all of them" {
+    provide { std.sys.Clock.Test } {
+        let server = Server.new("/data/audit.log", "/data/state")
+        let one = Budget.connection()
+        let (burst, wait) = drain(mut server, mut one)
+        assert burst == CONNECTION_BURST && wait >= 1 && wait <= 2
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert drain(mut server, mut one).0 == 2 * CONNECTION_PER_SECOND
+        // Two more connections can't get past the total.
+        let two = Budget.connection()
+        let three = Budget.connection()
+        let got = drain(mut server, mut two).0 + drain(mut server, mut three).0
+        assert got < TOTAL_BURST && got + burst <= TOTAL_BURST + 30
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        let later = Budget.connection()
+        assert drain(mut server, mut later).0 == CONNECTION_BURST
+    }
+}

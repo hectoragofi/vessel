@@ -481,14 +481,16 @@ vm *vm_build(const vm_input *in) {
     if (!sections(m, in, counts)) m->failed = true;
     m->destructive = counts[DELETE] != 0;
 
-    if (m->lines.n) say(m, VM_GAP, "");
-    say(m, VM_LABEL, in->page ? "Sent by the app\xe2\x80\x99s page. Vessel hasn\xe2\x80\x99t checked it."
-                              : "Sent by the agent. Vessel hasn\xe2\x80\x99t checked it.");
-    add_line(m, VM_ARG, "Caller", in->caller, strlen(in->caller), 0);
-    add_line(m, VM_ARG, "Command", in->command, strlen(in->command), 0);
-    /* With a preview, the list above is the summary. */
-    if (!in->preview) argument(m, "Summary", in->summary);
-    argument(m, "Arguments", in->details);
+    if (!in->bare) {
+        if (m->lines.n) say(m, VM_GAP, "");
+        say(m, VM_LABEL, in->page ? "Sent by the app\xe2\x80\x99s page. Vessel hasn\xe2\x80\x99t checked it."
+                                  : "Sent by the agent. Vessel hasn\xe2\x80\x99t checked it.");
+        add_line(m, VM_ARG, "Caller", in->caller, strlen(in->caller), 0);
+        add_line(m, VM_ARG, "Command", in->command, strlen(in->command), 0);
+        /* With a preview, the list above is the summary. */
+        if (!in->preview) argument(m, "Summary", in->summary);
+        argument(m, "Arguments", in->details);
+    }
     words(m, in, counts);
 
     m->file_rows = calloc(m->files.n ? m->files.n : 1, sizeof *m->file_rows);
@@ -628,4 +630,130 @@ void vm_spoken(const vm *m, size_t i, char *out, size_t cap) {
         if (n - (lead - 1) < want) n = lead - 1;
     }
     out[n] = 0;
+}
+
+/* ---- words for the history window ---- */
+
+#define SHOWN_NAME 40 /* cells */
+#define SHOWN_NAMES 3
+#define ELLIPSIS "\xe2\x80\xa6"
+
+/* Appends text whole, or nothing: a cut never lands inside a character or a code. */
+static void put(char *out, size_t cap, const char *s, size_t n) {
+    size_t at = strlen(out);
+    if (at + n < cap) {
+        memcpy(out + at, s, n);
+        out[at + n] = 0;
+    }
+}
+static void lit(char *out, size_t cap, const char *s) { put(out, cap, s, strlen(s)); }
+
+static unsigned width_of(uint32_t cp) { return vt_is_hidden(cp) ? 8 : cells_of(cp) ? cells_of(cp) : 1; }
+
+/* A name as it stands among Vessel's own words. `also`: what else counts as plain. */
+static void quoted(const char *s, const char *also, char *out, size_t cap) {
+    size_t n = strlen(s), total = 0, tail = n;
+    bool plain = n != 0;
+    for (size_t i = 0; i < n;) {
+        uint32_t cp;
+        i += next_char(s + i, n - i, &cp);
+        total += width_of(cp);
+        plain &= cp < 128 && ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') ||
+                              (cp && strchr(also, (int)cp)));
+    }
+    size_t head = n;
+    if (total > SHOWN_NAME) { /* the middle goes, so the ending stays in sight */
+        unsigned cells = 0;
+        for (head = 0; head < n;) {
+            uint32_t cp;
+            size_t k = next_char(s + head, n - head, &cp);
+            if (cells + width_of(cp) > SHOWN_NAME / 2) break;
+            cells += width_of(cp);
+            head += k;
+        }
+        size_t skipped = total - cells, past = head;
+        while (past < n && skipped > SHOWN_NAME / 2 - 1) {
+            uint32_t cp;
+            past += next_char(s + past, n - past, &cp);
+            skipped -= width_of(cp);
+        }
+        tail = past;
+    }
+    if (!plain) lit(out, cap, "\xe2\x80\x9c");
+    for (size_t i = 0; i < n;) {
+        if (i == head && head < n) {
+            lit(out, cap, ELLIPSIS);
+            i = tail;
+            head = n;
+            continue;
+        }
+        uint32_t cp;
+        size_t k = next_char(s + i, n - i, &cp);
+        if (vt_is_hidden(cp)) {
+            char code[16];
+            snprintf(code, sizeof code, "%c<U+%04X>%c", VM_CODE_ON, (unsigned)cp, VM_CODE_OFF);
+            lit(out, cap, code);
+        } else if (cp == '"' || cp == 0x201c || cp == 0x201d) lit(out, cap, "'");
+        else put(out, cap, s + i, k);
+        i += k;
+    }
+    /* the mark after it keeps right-to-left letters from pulling our words around */
+    if (!plain) lit(out, cap, "\xe2\x80\x9d\xe2\x80\x8e");
+}
+
+void vm_who(const char *caller, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (!strncmp(caller, "agent:", 6)) caller += 6;
+    if (!*caller) lit(out, cap, "Unknown agent");
+    else quoted(caller, "-_.", out, cap);
+}
+
+void vm_path(const char *path, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    quoted(path, "-_./", out, cap);
+}
+
+void vm_did(const vm_file *files, size_t count, size_t more, char *out, size_t cap) {
+    static const struct { const char *kind, *verb; } verbs[] = {
+        {"edit", "changed"}, {"create", "created"}, {"delete", "deleted"}, {"rename_from", "renamed"},
+        {"rename", "renamed"}, {"rename_to", "created"},
+    };
+    struct { const char *verb, *path, *to; } items[SHOWN_NAMES];
+    size_t n = 0, rest = more;
+    if (!cap) return;
+    out[0] = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *verb = "changed", *to = NULL;
+        for (size_t k = 0; k < sizeof verbs / sizeof *verbs; k++)
+            if (!strcmp(files[i].kind, verbs[k].kind)) verb = verbs[k].verb;
+        if (!strcmp(files[i].kind, "rename_from") && i + 1 < count && !strcmp(files[i + 1].kind, "rename_to"))
+            to = files[i + 1].path;
+        if (n < SHOWN_NAMES) items[n].verb = verb, items[n].path = files[i].path, items[n].to = to, n++;
+        else rest++;
+        if (to) i++;
+    }
+    for (size_t i = 0; i < n;) {
+        size_t end = i + 1;
+        while (end < n && items[end].verb == items[i].verb) end++;
+        if (i) lit(out, cap, end == n ? " and " : ", ");
+        lit(out, cap, items[i].verb);
+        for (size_t k = i; k < end; k++) {
+            lit(out, cap, k == i ? " " : k + 1 == end ? " and " : ", ");
+            quoted(items[k].path, "-_./", out, cap);
+            if (items[k].to) {
+                lit(out, cap, " to ");
+                quoted(items[k].to, "-_./", out, cap);
+            }
+        }
+        i = end;
+    }
+    if (rest) {
+        char words[48];
+        snprintf(words, sizeof words, " and %zu more file%s", rest, rest == 1 ? "" : "s");
+        lit(out, cap, words);
+    }
+    if (!n) lit(out, cap, "changed no files");
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] -= 32;
 }

@@ -1,0 +1,54 @@
+namespace vessel
+
+// How many calls an agent may make. An agent at work reads a few files a second, sometimes a
+// whole folder at once; these numbers are well past that and stop a loop.
+
+/// Calls one connection can make at once: a folder of a few hundred files.
+pub const CONNECTION_BURST: u64 = 300
+/// And then each second, more than a model can ask for one after another.
+pub const CONNECTION_PER_SECOND: u64 = 5
+/// Over all connections together, so reconnecting gains nothing: two busy agents.
+pub const TOTAL_BURST: u64 = 600
+pub const TOTAL_PER_SECOND: u64 = 10
+
+/// Units in one call, so that a part of a second counts.
+priv const CALL: u64 = 1_000_000_000
+
+/// A bucket of calls that fills again with time.
+pub struct Budget {
+    priv burst: u64
+    priv per_second: u64
+    priv level: u64
+    priv at: u64 = 0
+}
+
+fn Budget.full(burst: u64, per_second: u64) -> Budget {
+    Budget { burst, per_second, level: burst * CALL }
+}
+
+/// What one new connection may do.
+pub fn Budget.connection() -> Budget { Budget.full(CONNECTION_BURST, CONNECTION_PER_SECOND) }
+
+/// Takes a call from both budgets if each has one; else the seconds until they do, and takes
+/// nothing.
+fn spend(mut own: Budget, mut all: Budget, now: u64) -> u64 {
+    let wait = std.num.max(own.wait(now), all.wait(now))
+    if wait == 0 {
+        own.level -= CALL
+        all.level -= CALL
+    }
+    wait
+}
+
+/// Refills, and answers the whole seconds until a call fits. 0 if one does now.
+priv fn Budget.wait(mut b: Budget, now: u64) -> u64 {
+    let passed: u64 = if now > b.at { now - b.at } else { 0 }
+    b.at = now
+    let room: u64 = b.burst * CALL - b.level
+    // An hour fills any bucket here; more would overflow.
+    let gained: u64 = if passed >= 3600 * CALL { room } else { std.num.min(passed * b.per_second, room) }
+    b.level += gained
+    if b.level >= CALL { return 0 }
+    let each: u64 = b.per_second * CALL
+    (CALL - b.level + each - 1) / each
+}

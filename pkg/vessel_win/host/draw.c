@@ -73,6 +73,7 @@ void vd_fonts_load(vd_fonts *f, UINT dpi) {
     vd_fonts_free(f);
     f->dpi = dpi;
     f->title = font(dpi, 22, FW_SEMIBOLD, L"Segoe UI Variable Display", L"Segoe UI");
+    f->heading = font(dpi, 17, FW_SEMIBOLD, L"Segoe UI Variable Display", L"Segoe UI");
     f->body = font(dpi, 14, FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI");
     f->strong = font(dpi, 14, FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
     f->note = font(dpi, 12, FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI");
@@ -91,7 +92,7 @@ void vd_fonts_load(vd_fonts *f, UINT dpi) {
 }
 
 void vd_fonts_free(vd_fonts *f) {
-    HFONT *all[] = {&f->title, &f->body, &f->strong, &f->note, &f->note_strong, &f->mono, &f->mono_strong};
+    HFONT *all[] = {&f->title, &f->heading, &f->body, &f->strong, &f->note, &f->note_strong, &f->mono, &f->mono_strong};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
         if (*all[i]) DeleteObject(*all[i]), *all[i] = NULL;
 }
@@ -203,6 +204,73 @@ void vd_button(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, co
     SelectObject(dc, old);
 }
 
+static COLORREF code_colour(const vd_palette *p) {
+    return p->contrast ? p->ink : p->dark ? RGB(0xf6, 0xe7, 0xbd) : RGB(0x4a, 0x3a, 0x08);
+}
+
+void vd_marked(HDC dc, const vd_palette *p, const RECT *r, const char *s, HFONT base,
+               COLORREF colour, int line, int lines) {
+    static wchar_t w[2048];
+    HGDIOBJ old = SelectObject(dc, base);
+    SetBkMode(dc, TRANSPARENT);
+    int room = r->right - r->left, x = r->left, row = 0;
+    SIZE dots = {0};
+    GetTextExtentPoint32W(dc, L"\x2026", 1, &dots);
+    size_t n = strlen(s), at = 0;
+    bool done = false;
+    while (at < n && !done) {
+        /* one word with the space after it, or one code */
+        bool code = s[at] == VM_CODE_ON;
+        size_t from = at + code, to = from;
+        if (code) {
+            while (to < n && s[to] != VM_CODE_OFF) to++;
+            at = to < n ? to + 1 : n;
+        } else {
+            while (to < n && s[to] != ' ' && s[to] != VM_CODE_ON) to++;
+            if (to < n && s[to] == ' ') to++;
+            at = to;
+        }
+        int k = wide_of(s + from, to - from, w, 2048);
+        for (int i = 0; i < k && !done;) {
+            SIZE size;
+            GetTextExtentPoint32W(dc, w + i, k - i, &size);
+            int take = k - i;
+            bool last = row + 1 >= lines;
+            /* the last line keeps room for the ellipsis while more follows */
+            int space = r->right - x - (last && at < n ? dots.cx : 0);
+            if (size.cx > space) {
+                if (!last && x > r->left && (size.cx <= room || code)) {
+                    x = r->left, row++;
+                    continue;
+                }
+                GetTextExtentExPointW(dc, w + i, k - i, space > 0 ? space : 0, &take, NULL, &size);
+                if (take > 0 && IS_HIGH_SURROGATE(w[i + take - 1])) take--;
+                if (!take && x == r->left && !last) take = IS_HIGH_SURROGATE(w[i]) ? 2 : 1;
+                GetTextExtentPoint32W(dc, w + i, take, &size);
+                if (last) done = true;
+            }
+            int y = r->top + row * line;
+            TEXTMETRICW tm;
+            GetTextMetricsW(dc, &tm);
+            if (take && code) {
+                RECT chip = {x, y + 1, x + size.cx, y + line - 1};
+                if (p->contrast) FrameRect(dc, &chip, GetSysColorBrush(COLOR_WINDOWTEXT));
+                else vd_fill(dc, &chip, p->code_fill);
+                SetBkMode(dc, TRANSPARENT);
+            }
+            SetTextColor(dc, code ? code_colour(p) : colour);
+            ExtTextOutW(dc, x, y + (line - tm.tmHeight) / 2, 0, NULL, w + i, (UINT)take, NULL);
+            x += size.cx;
+            i += take;
+            if (done) {
+                SetTextColor(dc, colour);
+                ExtTextOutW(dc, x, y + (line - tm.tmHeight) / 2, 0, NULL, L"\x2026", 1, NULL);
+            } else if (i < k) x = r->left, row++;
+        }
+    }
+    SelectObject(dc, old);
+}
+
 /* ---- rows ---- */
 
 #define MAX_RUNS 1024 /* more than the parts of the widest row */
@@ -284,7 +352,7 @@ void vd_row(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, const
     if (head_danger) ink = p->on_danger;
     vd_fill(dc, r, bg);
     RECT text = {r->left + f->gutter, r->top, r->right - pad, r->bottom};
-    COLORREF code_ink = p->contrast ? p->ink : p->dark ? RGB(0xf6, 0xe7, 0xbd) : RGB(0x4a, 0x3a, 0x08);
+    COLORREF code_ink = code_colour(p);
 
     switch (row->type) {
     case VM_GAP:

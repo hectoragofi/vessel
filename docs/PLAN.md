@@ -50,8 +50,13 @@ Update this section only with results that were actually run.
   `examples/notes/test/desktop.mjs` drives the released app there with a real mouse and keyboard, in light, dark, 150 %
   and high contrast. All jobs pass. The manager read the changes and looked at the pictures.
 
-Open: not tried on a clean Windows 10 or 11, a second monitor or with a screen reader speaking. Reads by an agent aren't limited in number, so they can grow the audit log
-without end. The owner can only undo the newest agent change from the menu; there is no history list yet.
+- 23 Dec 2026, history window, read limits, time slice and rotated logs: pkg/vessel passes 88 tests, vessel_mcp 13,
+  the host 2310 checks without a window, and all CI jobs pass, including the history window on the runner's real
+  screen. On that runner, with 3 agents flooding `notes-list` on 50 notes, the median page round trip went from about
+  20 ms to about 2 ms (idle 1.4 ms). On a slower PC it went from about
+  440 ms to about 105 ms.
+
+Open: not tried on a clean Windows 10 or 11, a second monitor or with a screen reader speaking.
 
 Rules added while joining the parts:
 
@@ -187,7 +192,12 @@ target's hash again, then swap it in. If a check fails partway, put back the fil
 on this PC, are limited by count, size and age (30 days), and the owner can clear them.
 
 **Undo is for agent changes.** The core keeps the last 20 applied agent change sets. The page's own saves never
-push one out. Undo is refused with `stale` if a file changed since.
+push one out. Undo is refused with `stale` if a file changed since, and the message names the file.
+
+**The history window** ("Agent changes" in the app window's title bar menu) lists those change sets and undoes any
+one of them. Each history file of an agent's change also keeps who made it, the kind of each file change and the
+new contents, so it can be shown after the files moved on. The window is native and not modal, is never on top of
+an approval, and has no protocol message. It shows what the core gives it and reports what the owner asks.
 
 ## Rules that must not break
 
@@ -228,7 +238,17 @@ time, because it holds a lock in the state folder.
   other tool. Nothing in MCP can approve, undo, clear history or show another agent's work.
 - **Writes** return `needs_approval` with an id and a summary. `vessel_status` reports what became of it.
 - **Leaving:** when an agent disconnects, its waiting changes are withdrawn.
-- **Limits:** 8 connections, and 4 waiting calls per connection.
+- **Limits:** 8 connections, and 4 waiting calls per connection. Command calls: a burst of 300 and then 5 a second
+  per connection, 600 and 10 a second over all of them. Over that the call isn't run and the reply says when to try
+  again. Every command call counts, so a change can't be used to get round it; `vessel_status` doesn't. One poll
+  answers agents for at most about 10 ms, so the page is never far behind.
+
+## Logs
+
+In the state folder, rotated by size: `audit.log` (changes, approvals, refused changes, the page's calls: 4 MiB and
+4 older files), `audit-reads.log` (agents' reads) and `audit-refused.log` (agents' refused reads, unknown commands,
+the first turned-away call of a run) with 1 MiB and 2 older files each. Nothing an agent can do by reading writes to
+`audit.log`, so reads never push a change out of it.
 
 Another program running as the same Windows user can read the secret and connect as an agent. It still can't
 approve through the channel, but it could already change the owner's files directly.

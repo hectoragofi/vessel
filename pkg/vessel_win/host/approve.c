@@ -72,7 +72,7 @@ static void arm(HWND hwnd) {
 
 /* ---- system parts that are loaded when first needed, so that nothing new has to be linked ---- */
 
-static FARPROC entry(const wchar_t *dll, const char *name) {
+FARPROC vw_entry(const wchar_t *dll, const char *name) {
     HMODULE m = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return m ? GetProcAddress(m, name) : NULL;
 }
@@ -101,12 +101,12 @@ static void apply_theme(HWND hwnd) {
     shown.window_brush = CreateSolidBrush(shown.palette.window);
     shown.note_brush = CreateSolidBrush(vm_preview(shown.item->view) ? shown.palette.window : shown.palette.warn_fill);
     typedef HRESULT(WINAPI * attribute_fn)(HWND, DWORD, LPCVOID, DWORD);
-    attribute_fn attribute = (attribute_fn)(void *)entry(L"dwmapi.dll", "DwmSetWindowAttribute");
+    attribute_fn attribute = (attribute_fn)(void *)vw_entry(L"dwmapi.dll", "DwmSetWindowAttribute");
     BOOL dark = shown.palette.dark;
     if (attribute) attribute(hwnd, 20 /* dark title bar */, &dark, sizeof dark);
     HWND list = item(hwnd, ID_LIST);
     typedef HRESULT(WINAPI * theme_fn)(HWND, LPCWSTR, LPCWSTR);
-    theme_fn theme = (theme_fn)(void *)entry(L"uxtheme.dll", "SetWindowTheme");
+    theme_fn theme = (theme_fn)(void *)vw_entry(L"uxtheme.dll", "SetWindowTheme");
     if (theme) theme(list, shown.palette.dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
     SendMessageW(list, LVM_SETBKCOLOR, 0, shown.palette.paper);
     RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
@@ -773,7 +773,7 @@ int32_t vessel_win_ask(const uint8_t *json, size_t len) {
         changes[i] = (vt_change){row[PATH].str, row[KIND].str, row[OLD].str, row[NEW].str};
     }
     vm_input in = {f[CALLER].str, f[COMMAND].str, f[SUMMARY].str, f[DETAILS].str, changes, n,
-                   f[PREVIEW].boolean, f[SOURCE].present && !strcmp(f[SOURCE].str, "page")};
+                   f[PREVIEW].boolean, f[SOURCE].present && !strcmp(f[SOURCE].str, "page"), false};
     vm *view = vm_build(&in);
     if (!view) goto done; /* e.g. a kind of change we don't know */
 

@@ -88,6 +88,35 @@ A command that only needs `vessel.ReadFiles`, or nothing, is a `read`. Anything 
 - An unanswered request expires after 10 minutes.
 - "Undo last agent change" in the window's title bar menu takes back the newest one.
 
+## Agent changes and undo
+
+"Agent changes" in the same menu opens a window that lists what agents did, newest first: when, who,
+what, and whether it can still be undone. Selecting one shows the same view of the files as the
+approval window, from the contents recorded at the time. "Undo this change" takes back that one,
+even if newer ones came after it, as long as its files haven't changed since. If one has, the window
+says which, and nothing changes.
+
+The history holds old and new file contents. It stays on the PC, keeps the last 20 changes for at
+most 30 days, and "Clear history" deletes it. The page and agents can't open or answer this window.
+
+## Limits on agents, and the logs
+
+A connection can make 300 calls at once and then 5 a second; all connections together 600 and then
+10 a second. So an agent can read a folder of a few hundred files at once; a larger one goes on at
+5 a second after the first 300. A call over the limit isn't run, and the reply says when to try
+again. While one agent floods the app, the others share the same total and can be told to wait too. The app also answers agents in slices of about 10 ms, so the page stays
+responsive while one floods it.
+
+The logs are in the app's state folder and are rotated by size, so they stay bounded:
+
+| File | Holds | Size |
+|---|---|---|
+| `audit.log` | Changes, approvals, refused changes, and the page's own calls | 4 MiB, 4 older ones |
+| `audit-reads.log` | Agents' reads | 1 MiB, 2 older ones |
+| `audit-refused.log` | Agents' refused reads, unknown commands and the limit | 1 MiB, 2 older ones |
+
+So no amount of reading can push a change or an approval out of the log.
+
 ## Connecting an agent
 
 Start the app. Then give the agent this MCP server:
@@ -129,10 +158,11 @@ Safety:
 
 Behaviour:
 
-- Agent reads aren't limited in number, so an agent can grow the audit log without end.
+- The history window hasn't been tried with a screen reader speaking.
+- The limits count calls, not their size. One very slow read still makes the page wait for it.
+- Refused reads are only in their own log, where enough of them push out older ones.
 - Waiting approvals are lost on restart; the agent has to ask again.
-- Undo covers agent changes only, newest first; there is no history list. The last 20 are kept, for
-  at most 30 days. The history holds old file contents and stays on the PC.
+- Undo covers agent changes only. The last 20 are kept, for at most 30 days, and there is no redo.
 - Changes by other programs don't tell the page.
 - After you close the window the page has half a second to save; a slower save is lost.
 - One copy of an app runs at a time.

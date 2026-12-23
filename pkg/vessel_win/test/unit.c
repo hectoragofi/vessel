@@ -313,7 +313,7 @@ static void test_queue(void) {
 /* ---- the approval window's model: diff, folding, wording, long content ---- */
 
 static vm *model(const vt_change *c, size_t n, bool preview, bool page, const char *caller) {
-    vm_input in = {caller, "notes.save", "", "{}", c, n, preview, page};
+    vm_input in = {caller, "notes.save", "", "{}", c, n, preview, page, false};
     return vm_build(&in);
 }
 
@@ -469,7 +469,56 @@ static void test_long(void) {
     free(text);
 }
 
+/* The words of the history window. Codes are marked so they can be drawn apart. */
+#define DID(...) do { const vm_file f_[] = {__VA_ARGS__}; vm_did(f_, sizeof f_ / sizeof *f_, 0, out, sizeof out); } while (0)
+#define IS(s) do { checks++; if (strcmp(out, s)) { failures++; printf("FAIL line %d: got '%s'\n", __LINE__, out); } } while (0)
+static void test_history_words(void) {
+    char out[1024];
+    DID({"ideas.md", "edit"}, {"plan.md", "create"});
+    IS("Changed ideas.md and created plan.md");
+    DID({"a.md", "edit"}, {"b.md", "edit"}, {"c.md", "delete"});
+    IS("Changed a.md and b.md and deleted c.md");
+    DID({"old.md", "rename_from"}, {"sub/new.md", "rename_to"});
+    IS("Renamed old.md to sub/new.md");
+    DID({"a", "create"}, {"b", "create"}, {"c", "create"}, {"d", "create"}, {"e", "delete"});
+    IS("Created a, b and c and 2 more files");
+    const vm_file one[] = {{"a.md", "edit"}};
+    vm_did(one, 1, 7, out, sizeof out);
+    IS("Changed a.md and 7 more files");
+    /* a name that isn't a plain word is quoted, so it can't read as Vessel's words */
+    DID({"x.md and deleted y.md", "edit"});
+    IS("Changed \xe2\x80\x9cx.md and deleted y.md\xe2\x80\x9d\xe2\x80\x8e");
+    DID({"a\xe2\x80\xae" "fdp.exe", "create"});
+    IS("Created \xe2\x80\x9c" "a\x01<U+202E>\x02" "fdp.exe\xe2\x80\x9d\xe2\x80\x8e");
+    /* a long name keeps its start and its end */
+    DID({"a-very-long-name-that-goes-on-and-on-and-on-and-on-forever.exe", "edit"});
+    CHECK(strstr(out, "Changed a-very-long-name") == out && strstr(out, "\xe2\x80\xa6") && strstr(out, "forever.exe") && strlen(out) < 60);
+    vm_who("agent:claude", out, sizeof out);
+    IS("claude");
+    vm_who("", out, sizeof out);
+    IS("Unknown agent");
+    vm_who("agent:Unknown agent", out, sizeof out);
+    IS("\xe2\x80\x9cUnknown agent\xe2\x80\x9d\xe2\x80\x8e");
+    vm_who("agent:you \xc2\xb7 Today", out, sizeof out);
+    CHECK(strstr(out, "\xe2\x80\x9cyou ") == out);
+    /* never past the end of a small buffer */
+    char small[8];
+    vm_who("agent:abcdefghijklmnop", small, sizeof small);
+    CHECK(strlen(small) < sizeof small);
+
+    /* the diff alone, with nothing about a caller */
+    const vt_change c = {"a.md", "edit", "one", "two"};
+    vm_input in = {.caller = "", .command = "", .summary = "", .details = "", .changes = &c, .count = 1, .preview = true, .bare = true};
+    vm *m = vm_build(&in);
+    vm_row r;
+    bool labelled = false;
+    for (size_t i = 0; vm_get(m, i, &r); i++) labelled |= r.type == VM_LABEL || r.type == VM_ARG;
+    CHECK(m && vm_count(m) == 3 && !labelled);
+    vm_free(m);
+}
+
 int main(void) {
+    test_history_words();
     test_diff();
     test_fold();
     test_words();

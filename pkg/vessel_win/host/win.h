@@ -21,11 +21,22 @@ void va_clear(void);              /* drops everything, with no answers */
 /* The activation context of the current common controls, or INVALID_HANDLE_VALUE. */
 HANDLE va_modern_controls(void);
 
+/* A system function loaded when first needed (approve.c). */
+FARPROC vw_entry(const wchar_t *dll, const char *name);
+
+/* history.c, as seen by the message loop */
+void vh_asked(void);              /* the title bar's menu asked for the history */
+const char *vh_peek(void);        /* the oldest thing the owner asked for, or NULL */
+void vh_pop(void);
+bool vh_filter(MSG *msg);         /* keyboard handling of the history window */
+void vh_close(void);              /* closes it and drops what was asked */
+
 #ifdef VESSEL_TEST_HIDDEN
 /* ---- only in the hidden-window test build; the shipped library has none of this ---- */
 /* Called each time a hidden approval window has been set up. */
 extern void (*vwt_on_dialog)(HWND dialog);
 HWND vwt_window(void);
+HWND vwt_history(void);
 /* URLs that would have been opened in the default browser, one per line. */
 const char *vwt_externals(void);
 void vwt_pump(int ms);

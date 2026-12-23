@@ -9,16 +9,21 @@ pub const HISTORY_SECONDS: u64 = 2_592_000
 
 priv const HEADER: str = "vessel-history 1 "
 
-/// One path of a change set: what stood there, and the mark of what the change puts there.
+/// One path of a change set: what stood there, and the mark of what the change puts there. For an
+/// agent's change also what kind it is and the new contents, so the owner can look at it later.
 priv struct Record {
     path: str
     old: Entry
     new: str
+    kind: str = ""
+    after: Option<Entry> = .None
 }
 
 priv struct History {
     /// Whether it goes on the undo list.
     agent: bool
+    /// Who did it, as the log names it.
+    caller: str = ""
     command: str
     /// For an undo, the name of the entry it takes back.
     undoes: str
@@ -34,10 +39,25 @@ priv fn mark_of(e: Entry) -> str {
     }
 }
 
+/// `,"<name>":"absent"|"dir"|"file"`, with the bytes of a file in `data_name`.
+priv fn push_entry(mut out: std.bytes.Bytes, name: str, data_name: str, e: Entry) {
+    out.push_str(",\"$name\":")
+    match e {
+        .Absent => out.push_str("\"absent\""),
+        .Dir => out.push_str("\"dir\""),
+        .File(bytes) => {
+            out.push_str("\"file\",\"$data_name\":")
+            push_json_str(mut out, std.enc.base64_str(bytes.view_of(), .Standard))
+        }
+    }
+}
+
 priv fn encode(h: History) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(if h.agent { "{\"agent\":true,\"command\":" } else { "{\"agent\":false,\"command\":" })
     push_json_str(mut out, h.command)
+    out.push_str(",\"caller\":")
+    push_json_str(mut out, h.caller)
     out.push_str(",\"undoes\":")
     push_json_str(mut out, h.undoes)
     out.push_str(",\"changes\":[")
@@ -45,17 +65,14 @@ priv fn encode(h: History) -> str {
         if i > 0 { out.push_str(",") }
         out.push_str("{\"path\":")
         push_json_str(mut out, h.records[i].path)
-        out.push_str(",\"old\":")
-        match h.records[i].old {
-            .Absent => out.push_str("\"absent\""),
-            .Dir => out.push_str("\"dir\""),
-            .File(bytes) => {
-                out.push_str("\"file\",\"data\":")
-                push_json_str(mut out, std.enc.base64_str(bytes.view_of(), .Standard))
-            }
-        }
+        push_entry(mut out, "old", "data", h.records[i].old)
         out.push_str(",\"new\":")
         push_json_str(mut out, h.records[i].new)
+        if h.records[i].after is .Some(e) {
+            out.push_str(",\"kind\":")
+            push_json_str(mut out, h.records[i].kind)
+            push_entry(mut out, "after", "after_data", e)
+        }
         out.push_str("}")
     }
     out.push_str("]}")
@@ -70,24 +87,30 @@ priv fn text_field(node: std.json.DocNode, name: str) -> Option<str> {
     .None
 }
 
+priv fn decode_entry(node: std.json.DocNode, name: str, data_name: str) -> Option<Entry> {
+    let .Some(kind) = text_field(node, name) else { return .None }
+    if kind == "absent" { return .Some(.Absent) }
+    if kind == "dir" { return .Some(.Dir) }
+    if kind != "file" { return .None }
+    let .Some(data) = text_field(node, data_name) else { return .None }
+    try {
+        .Some(.File(std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)?))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
 priv fn decode_record(node: std.json.DocNode) -> Option<Record> {
     let .Some(path) = text_field(node, "path") else { return .None }
-    let .Some(kind) = text_field(node, "old") else { return .None }
     let .Some(new) = text_field(node, "new") else { return .None }
-    let old: Entry = .Absent
-    if kind == "dir" {
-        old = .Dir
-    } else if kind == "file" {
-        let .Some(data) = text_field(node, "data") else { return .None }
-        try {
-            old = .File(std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)?)
-        } catch {
-            std.Malformed { .. } => return .None,
-        }
-    } else if kind != "absent" {
-        return .None
+    let .Some(old) = decode_entry(node, "old", "data") else { return .None }
+    // Older files have neither of these.
+    let after: Option<Entry> = .None
+    if node.get("after") is .Some(_) {
+        let .Some(e) = decode_entry(node, "after", "after_data") else { return .None }
+        after = .Some(move e)
     }
-    .Some(Record { path, old: move old, new })
+    .Some(Record { path, old: move old, new, kind: text_field(node, "kind") ?? "", after: move after })
 }
 
 /// Nothing unless the file is whole and in the expected shape.
@@ -118,7 +141,7 @@ priv fn decode(text: str) -> Option<History> {
         let .Some(record) = decode_record(e) else { return .None }
         records.push(move record)
     }
-    .Some(History { agent, command, undoes, records: move records })
+    .Some(History { agent, caller: text_field(root, "caller") ?? "", command, undoes, records: move records })
 }
 
 /// The history folder under `state`, made if missing. A state folder that commands could reach

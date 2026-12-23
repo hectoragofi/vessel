@@ -17,7 +17,7 @@ typedef struct {
 } vd_palette;
 
 typedef struct {
-    HFONT title, body, strong, note, note_strong, mono, mono_strong;
+    HFONT title, heading, body, strong, note, note_strong, mono, mono_strong;
     int cell;  /* width of one monospace character */
     int row;   /* height of a row of the list */
     int gutter;
@@ -41,5 +41,10 @@ void vd_button(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, co
                vd_button_kind kind, COLORREF behind, bool disabled, bool pressed, bool ring);
 
 void vd_row(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, const vm_row *row, bool focused);
+
+/* Words with marked codes (see model.h), wrapped to at most `lines` lines and cut with an
+ * ellipsis. Each word is drawn by itself, so right-to-left names can't reorder the rest. */
+void vd_marked(HDC dc, const vd_palette *p, const RECT *r, const char *utf8, HFONT font,
+               COLORREF colour, int line, int lines);
 
 #endif

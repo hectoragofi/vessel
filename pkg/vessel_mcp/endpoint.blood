@@ -11,6 +11,9 @@ pub const MAX_AGENTS_WAITING: u64 = 8
 pub const PROOF_NS: u64 = 5_000_000_000
 /// Lines one connection gets answered per poll, so it can't starve the window.
 priv const LINES_PER_POLL: u64 = 4
+/// How long one poll answers agents before it goes back to the window, however much is waiting:
+/// the page is never behind more than this and one call.
+priv const SLICE_NS: u64 = 10_000_000
 priv const READ_CHUNK: u64 = 65_536
 priv const MAX_PROOF_LINE: u64 = 256
 
@@ -38,6 +41,8 @@ pub struct Endpoint {
     priv file: str
     priv tools: Vec<Tool>
     priv conns: Vec<Conn>
+    /// The connection the next poll starts with, so that none is always last.
+    priv turn: u64 = 0
 }
 
 /// What the app has to do after a poll.
@@ -257,33 +262,55 @@ priv fn others_waiting(conns: [Conn], server: vessel.Server) -> u64 {
     n
 }
 
+/// Answers one line of a connection, if it has one. True if it did.
 priv fn serve(mut endpoint: Endpoint, i: u64, mut server: vessel.Server, mut polled: Polled)
+    -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
-    for turn in 0..LINES_PER_POLL {
-        // A client that doesn't read its replies is not read from.
-        if !flush(mut endpoint.conns.items[i]) || endpoint.conns[i].gone { return }
-        let limit: u64 = if endpoint.conns[i].stage is .Open { MAX_LINE } else { MAX_PROOF_LINE }
-        let .Some(line) = next_line(mut endpoint.conns.items[i], limit) else { return }
-        let text: str = text_or_empty(line.view_of())
-        match endpoint.conns[i].stage {
-            .Hello => greet(mut endpoint.conns.items[i], endpoint.key.view_of(), text),
-            .Proof(nonce) => {
-                if same(text, proof(endpoint.key.view_of(), "bridge", nonce)) {
-                    endpoint.conns.items[i].stage = .Open
-                    queue(mut endpoint.conns.items[i], "ready")
-                } else {
-                    endpoint.conns.items[i].gone = true
-                }
-            }
-            .Open => {
-                let may_wait: bool = others_waiting(endpoint.conns.view_of(), server) < MAX_AGENTS_WAITING
-                let answer = endpoint.conns.items[i].client.message(mut server, endpoint.tools.view_of(), line.view_of(), may_wait)
-                for m in answer.page { polled.messages.push(m.clone()) }
-                if answer.approval is .Some(id) { polled.approvals.push(id.clone()) }
-                queue(mut endpoint.conns.items[i], answer.reply)
+    // A client that doesn't read its replies is not read from.
+    if !flush(mut endpoint.conns.items[i]) || endpoint.conns[i].gone { return false }
+    let limit: u64 = if endpoint.conns[i].stage is .Open { MAX_LINE } else { MAX_PROOF_LINE }
+    let .Some(line) = next_line(mut endpoint.conns.items[i], limit) else { return false }
+    let text: str = text_or_empty(line.view_of())
+    match endpoint.conns[i].stage {
+        .Hello => greet(mut endpoint.conns.items[i], endpoint.key.view_of(), text),
+        .Proof(nonce) => {
+            if same(text, proof(endpoint.key.view_of(), "bridge", nonce)) {
+                endpoint.conns.items[i].stage = .Open
+                queue(mut endpoint.conns.items[i], "ready")
+            } else {
+                endpoint.conns.items[i].gone = true
             }
         }
-        let _ = flush(mut endpoint.conns.items[i])
+        .Open => {
+            let may_wait: bool = others_waiting(endpoint.conns.view_of(), server) < MAX_AGENTS_WAITING
+            let answer = endpoint.conns.items[i].client.message(mut server, endpoint.tools.view_of(), line.view_of(), may_wait)
+            for m in answer.page { polled.messages.push(m.clone()) }
+            if answer.approval is .Some(id) { polled.approvals.push(id.clone()) }
+            queue(mut endpoint.conns.items[i], answer.reply)
+        }
+    }
+    let _ = flush(mut endpoint.conns.items[i])
+    true
+}
+
+/// One line from each connection in turn, a few times round, until the slice is used up.
+priv fn serve_all(mut endpoint: Endpoint, mut server: vessel.Server, mut polled: Polled, began: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    let count: u64 = endpoint.conns.len()
+    if count == 0 { return }
+    let first: u64 = endpoint.turn % count
+    for round in 0..LINES_PER_POLL {
+        let any: bool = false
+        for k in 0..count {
+            let i: u64 = (first + k) % count
+            if !serve(mut endpoint, i, mut server, mut polled) { continue }
+            any = true
+            if std.sys.Clock.now() - began >= SLICE_NS {
+                endpoint.turn = i + 1
+                return
+            }
+        }
+        if !any { break }
     }
 }
 
@@ -299,8 +326,8 @@ pub fn Endpoint.poll(mut endpoint: Endpoint, mut server: vessel.Server)
     for m in expired.messages { polled.messages.push(m.clone()) }
     accept_all(mut endpoint)
     let now = std.sys.Clock.now()
+    serve_all(mut endpoint, mut server, mut polled, now)
     for i in 0..endpoint.conns.len() {
-        serve(mut endpoint, i, mut server, mut polled)
         if !(endpoint.conns[i].stage is .Open) && now > endpoint.conns[i].since && now - endpoint.conns[i].since > PROOF_NS {
             endpoint.conns.items[i].gone = true
         }

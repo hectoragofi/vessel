@@ -51,12 +51,39 @@ priv fn clip(s: str) -> str {
     s[0..s.floor_char_boundary(200)].clone()
 }
 
-/// Appends to the log. A log inside the app's folders, where commands could rewrite it, is refused.
-priv fn append(log: str, line: str) needs { std.sys.Fs, Session } fails { std.sys.IoError } {
-    let real: str = std.sys.Fs.resolve(log)?
+/// How large the log of changes grows, and how many older files of it are kept.
+pub const LOG_BYTES: u64 = 4_194_304
+pub const LOG_OLD: u64 = 4
+/// The same for the logs of agents' reads and of their refused calls.
+pub const SIDE_LOG_BYTES: u64 = 1_048_576
+pub const SIDE_LOG_OLD: u64 = 2
+
+/// A log file and its limits. Older files are `<path>.1`, the newest of them, and so on.
+priv struct Log {
+    path: str
+    bytes: u64
+    old: u64
+}
+
+/// Makes room for `more` bytes. A file that can't be moved just keeps growing: nothing is lost.
+priv fn rotate(path: str, more: u64, log: Log) needs { std.sys.Fs } {
+    let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+    if size == 0 || size + more <= log.bytes { return }
+    let _ = try std.sys.Fs.remove("$path.${log.old}")
+    for i in 1..log.old {
+        let at: u64 = log.old - i
+        let _ = try std.sys.Fs.rename("$path.$at", "$path.${at + 1}")
+    }
+    let _ = try std.sys.Fs.rename(path, "$path.1")
+}
+
+/// Appends to a log. A log inside the app's folders, where commands could rewrite it, is refused.
+priv fn append(log: Log, line: str) needs { std.sys.Fs, Session } fails { std.sys.IoError } {
+    let real: str = std.sys.Fs.resolve(log.path)?
     if Session.reaches(real) {
         fail std.sys.io(std.sys.IoKind.Denied, "the audit log is inside the app's folder")
     }
+    rotate(real, line.len(), log)
     let fd = std.sys.Fs.open(real, std.sys.OpenHow.Append)?
     try {
         std.sys.Fs.write_all(fd, line)?

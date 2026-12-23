@@ -4,7 +4,7 @@
 // second folder holds @modelcontextprotocol/sdk. It builds a VESSEL_TEST_HIDDEN copy of the app
 // and runs every process of it under helper.c's watchdog.
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, statSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -170,6 +170,98 @@ const dialog = app => until('an approval window with its sentence', () => dialog
 const noDialog = app => until('the approval window is gone', () => dialogs(app).length === 0)
 function press(window, answer) {
   assert.equal(tool('press', window.hwnd, answer).status, 0, `press ${answer}`)
+}
+
+// ---- the history window ------------------------------------------------------------------------
+const ID = { entries: 200, sentence: 201, state: 202, changes: 203, undo: 204, clear: 205, notice: 206,
+  question: 207, keep: 208, forget: 209, empty: 210 }
+const history = app => {
+  const line = tool('history', app.pid).out
+  if (!line) return null
+  const [hwnd, visible, rows, diff, undo, sentence, state, notice, parts] = line.split('|')
+  return { hwnd, visible: visible === '1', rows: +rows, diff: +diff, undo: undo === '1', sentence, state, notice,
+    shows: id => parts.trim().split(' ').includes(String(id)) }
+}
+const historyShows = (app, what, probe) => until(`history window: ${what}`, () => { const h = history(app); return h && probe(h) ? h : null })
+const openHistory = async app => {
+  assert.equal(tool('history-open', app.pid).status, 0)
+  return historyShows(app, 'open', () => true)
+}
+const key = (app, id, k) => assert.equal(tool('key', history(app).hwnd, id, k).status, 0)
+const listed = (app, text) => historyShows(app, `selected ${text}`, h => h.sentence.includes(text) && h.diff > 0)
+/** An agent's save, approved. */
+async function approved(app, bot, path, body) {
+  const id = await bot.save(path, body)
+  press(await dialog(app), 'approve')
+  await noDialog(app)
+  await until(`${path} applied`, async () => await bot.state(id) === 'applied')
+}
+
+// ---- a flood of reads ----------------------------------------------------------------------------
+/** The page keeps answering while three agents call the most expensive read as fast as they can. */
+async function floodOfReads() {
+  const f = folders('flood')
+  for (let i = 0; i < 50; i++) writeFileSync(file(f, `note ${i}.md`), `# Note ${i}\n\n${'some text\n'.repeat(400)}`)
+  const app = await start(f)
+  const latency = () => app.page.evaluate(async () => {
+    const times = []
+    for (let i = 0; i < 60; i++) {
+      const id = `m${i}-${performance.now()}`
+      const at = performance.now()
+      await new Promise(done => {
+        const on = e => { if (JSON.parse(e.data).id === id) { chrome.webview.removeEventListener('message', on); done() } }
+        chrome.webview.addEventListener('message', on)
+        chrome.webview.postMessage(JSON.stringify({ v: 1, id, cmd: 'notes.read', args: { path: 'note 1.md' } }))
+      })
+      times.push(performance.now() - at)
+      await new Promise(r => setTimeout(r, 100))
+    }
+    times.sort((a, b) => a - b)
+    return { median: times[30].toFixed(1), p95: times[57].toFixed(1), max: times[59].toFixed(1) }
+  })
+  const logs = () => readdirSync(f.state).filter(n => n.startsWith('audit')).map(n => `${n}=${statSync(join(f.state, n)).size}`).join(' ')
+  // An agent at work reads every note once and is never turned away.
+  const reader = await agent(f, 'reader')
+  const list = await reader.call('notes-list')
+  assert.ok(!list.error, list.text)
+  for (let i = 0; i < 50; i++) {
+    const r = await reader.call('notes-read', { path: `note ${i}.md` })
+    assert.ok(!r.error, r.text)
+  }
+  await reader.close()
+  ok('an agent reads the list and all 50 notes without meeting the limit')
+  console.log('      page round trip, ms, idle:', JSON.stringify(await latency()))
+  const bots = [await agent(f, 'flood one'), await agent(f, 'flood two'), await agent(f, 'flood three')]
+  let flooding = true, sent = 0, ran = 0, limited = 0, said = ''
+  const began = Date.now()
+  const workers = bots.flatMap(bot => Array.from({ length: 16 }, async () => {
+    while (flooding) {
+      const r = await bot.call('notes-list'); sent++
+      if (r.error) { limited++; said = r.text } else ran++
+    }
+  }))
+  await sleep(500)
+  console.log('      page round trip, ms, flood (first burst):', JSON.stringify(await latency()))
+  const sustained = await latency()
+  console.log('      page round trip, ms, flood (sustained):', JSON.stringify(sustained))
+  // A slow machine takes longer to use up the calls: flood on until the limit is met.
+  await until('the flood meets the limit', () => limited > 0, 300000)
+  const refusing = await latency()
+  console.log('      page round trip, ms, flood (limit reached):', JSON.stringify(refusing))
+  flooding = false
+  await Promise.all(workers)
+  console.log(`      flood: ${sent} calls, ${ran} ran, ${limited} refused; logs: ${logs()}`)
+  if (said) console.log(`      refusal: ${said}`)
+  for (const b of bots) await b.close()
+  await stop(app)
+  const allowed = 600 + 10 * Math.ceil((Date.now() - began) / 1000)
+  assert.ok(limited > 0 && ran <= allowed, `the flood was limited: ${ran} ran of at most ${allowed}, ${limited} refused`)
+  assert.match(said, /^rate_limited: too many calls, so this one was not run\. Try again in \d+ seconds?\.$/)
+  const main = readFileSync(join(f.state, 'audit.log'), 'utf8')
+  assert.ok(!main.split('\n').some(l => l.includes('"caller":"agent:') && l.includes('"decision":"ran"')), 'agent reads stay out of the log of changes')
+  assert.ok(readFileSync(join(f.state, 'audit-reads.log'), 'utf8').includes('"caller":"agent:flood one"'))
+  assert.ok(Number(sustained.median) < 150, `the page stays responsive: ${JSON.stringify(sustained)}`)
+  ok(`a flood of reads is limited (${ran} ran, ${limited} refused), logged apart, and the page stays responsive`)
 }
 
 try {
@@ -354,6 +446,78 @@ try {
   ok('an approval that expires closes its window and changes nothing')
   await bot.close()
   await stop(app)
+
+  // ---- the history window ------------------------------------------------------------------------
+  f = folders('history')
+  writeFileSync(file(f, 'ideas.md'), '# Ideas\n\n- one\n')
+  writeFileSync(file(f, 'log.md'), '# Log\n')
+  app = await start(f)
+  await click(app, '.item', 'Ideas')
+  let h = await openHistory(app)
+  assert.equal(h.visible, false)
+  assert.ok(h.shows(ID.empty) && !h.shows(ID.entries) && !h.shows(ID.undo))
+  ok('history: the window menu opens it, empty')
+  bot = await agent(f, 'claude')
+  await approved(app, bot, 'ideas.md', '# Ideas\n\n- one\n- two\n')
+  await approved(app, bot, 'plan.md', '# Plan\n')
+  await approved(app, bot, 'log.md', '# Log\n\nwalked\n')
+  h = await historyShows(app, 'three changes', h => h.rows === 3)
+  assert.equal(h.sentence, 'claude: Changed ideas.md')
+  ok('history: an open window follows approvals and keeps what was selected')
+  key(app, ID.entries, 'up')
+  key(app, ID.entries, 'up')
+  h = await listed(app, 'Changed log.md')
+  assert.equal(h.state, 'Can be undone')
+  key(app, ID.entries, 'down')
+  h = await listed(app, 'Created plan.md')
+  assert.ok(h.undo)
+  key(app, ID.undo, 'space')
+  await onDisk(f, 'plan.md', null)
+  assert.equal(read(f, 'log.md'), '# Log\n\nwalked\n')
+  h = await historyShows(app, 'two changes', h => h.rows === 2)
+  await until('the page dropped the note', async () => !(await titles(app)).includes('Plan'))
+  ok('history: undoes the middle of three changes, and the page is told')
+
+  writeFileSync(file(f, 'ideas.md'), 'edited by someone else\n')
+  h = await listed(app, 'Changed ideas.md')
+  // The list was made before the edit: the press is what finds out.
+  if (h.undo) key(app, ID.undo, 'space')
+  h = await historyShows(app, 'refused', h => !h.undo && h.state.includes('ideas.md changed since'))
+  await sleep(300)
+  assert.equal(read(f, 'ideas.md'), 'edited by someone else\n')
+  assert.equal(h.rows, 2)
+  note(`history window: "${h.sentence}" / "${h.state}" / notice "${h.notice}"`)
+  ok('history: an undo of a changed file is refused, says which, and changes nothing')
+  assert.equal(tool('dialogs', app.pid).out, '')
+  const asking = await bot.save('log.md', 'while the history is open\n')
+  press(await dialog(app), 'deny')
+  await until('denied', async () => await bot.state(asking) === 'denied')
+  assert.ok(history(app))
+  ok('history: approvals open and answer while it is open')
+  await bot.close()
+  await stop(app)
+
+  app = await start(f)
+  assert.equal(history(app), null)
+  h = await openHistory(app)
+  h = await historyShows(app, 'two after a restart', h => h.rows === 2 && h.diff > 0)
+  assert.equal(h.sentence, 'claude: Changed log.md')
+  assert.ok(h.undo)
+  ok('history: it is all there after a restart')
+  key(app, ID.clear, 'space')
+  h = await historyShows(app, 'asks first', h => h.shows(ID.forget))
+  assert.equal(h.rows, 2)
+  key(app, ID.forget, 'space')
+  h = await historyShows(app, 'empty', h => h.rows === 0 && h.shows(ID.empty))
+  assert.deepEqual(readdirSync(join(f.state, 'history')), [])
+  key(app, ID.entries, 'escape')
+  await until('closed', () => history(app) === null)
+  ok('history: Clear history asks, then deletes the old contents from disk')
+  assert.deepEqual(app.errors, [], 'page errors')
+  await stop(app)
+
+  // ---- a flood of reads ------------------------------------------------------------------------
+  await floodOfReads()
 
   // ---- a damaged history file ------------------------------------------------------------------
   writeFileSync(join(f.state, 'history', '00000000000000000000-000000.pending'), 'not a history file')

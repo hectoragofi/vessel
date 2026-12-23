@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <commctrl.h>
+#include <time.h>
 
 #include "../host/vessel_win.h"
 #include "../host/win.h"
@@ -579,6 +580,8 @@ static void pictures(void) {
     CHECK(!seen_visible, "taking the pictures never marked a window visible");
 }
 
+static void test_history(void);
+
 static void test_approval(void) {
     vwt_on_dialog = on_dialog;
     wait_answer(); /* drain page events */
@@ -755,6 +758,8 @@ static void test_approval(void) {
 
     pictures();
 
+    test_history(); /* needs the app window, which closes below */
+
     CHECK(ask_id("m1") == 0 && ask_id("m2") == 0, "two waiting when the app window closes");
     PostMessageW(vwt_window(), WM_CLOSE, 0, 0);
     CHECK(answered("m1", false) && answered("m2", false), "closing the app window denies both");
@@ -778,6 +783,308 @@ static void test_no_window(void) {
     vessel_win_close();
     CHECK(!IsWindow(d) && vessel_win_next(buf, cap, &kind, -1) == -1 && errno == EBADF, "close drops it: no window, no answer");
     vwt_on_dialog = NULL;
+}
+
+/* ---- the history window ---- */
+
+enum { H_ENTRIES = 200, H_SENTENCE, H_STATE, H_CHANGES, H_UNDO, H_CLEAR, H_NOTICE, H_QUESTION, H_KEEP, H_FORGET, H_EMPTY, H_ABOUT };
+
+static int tell_history(const char *request) {
+    errno = 0;
+    return vessel_win_history((const uint8_t *)request, strlen(request)) ? errno : 0;
+}
+
+/* Windows may activate the window at any moment, which asks for a refresh. Skipped unless a check
+ * is about just that. */
+static bool want_refresh;
+
+/* The next thing the window asked for, or "" if nothing comes. */
+static const char *wait_asked(void) {
+    static char got[512];
+    got[0] = 0;
+    for (int i = 0; i < 50 && !got[0]; i++) {
+        vwt_pump(20);
+        while (vessel_win_pending() > 0) {
+            int32_t kind;
+            static uint8_t one[5 * 1024 * 1024];
+            int64_t n = vessel_win_next(one, sizeof one, &kind, -1);
+            if (n < 0) return got;
+            if (kind == VESSEL_WIN_HISTORY) {
+                snprintf(got, sizeof got, "%.*s", (int)n, (char *)one);
+                if (!want_refresh && !strcmp(got, "{\"do\":\"refresh\",\"id\":\"\"}")) {
+                    got[0] = 0;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    return got;
+}
+
+static bool asked_for(const char *what, const char *id) {
+    char want[200];
+    snprintf(want, sizeof want, "{\"do\":\"%s\",\"id\":\"%s\"}", what, id);
+    const char *got = wait_asked();
+    if (strcmp(got, want)) LOG("  wanted %s, got '%s'", want, got);
+    return !strcmp(got, want);
+}
+
+static HWND part(int id) { return GetDlgItem(vwt_history(), id); }
+static bool part_shown(int id) { return (GetWindowLongW(part(id), GWL_STYLE) & WS_VISIBLE) != 0; }
+static const char *part_text(int id) {
+    static char out[4][2000];
+    static int at;
+    at = (at + 1) % 4;
+    utf8_of(part(id), out[at], sizeof out[0]);
+    return out[at];
+}
+static int part_rows(int id) { return (int)SendMessageW(part(id), LVM_GETITEMCOUNT, 0, 0); }
+static const char *part_row(int id, int row) {
+    static char out[4096];
+    wchar_t text[1024] = L"";
+    LVITEMW it = {.pszText = text, .cchTextMax = 1024};
+    SendMessageW(part(id), LVM_GETITEMTEXTW, (WPARAM)row, (LPARAM)&it);
+    if (!WideCharToMultiByte(CP_UTF8, 0, it.pszText, -1, out, sizeof out, NULL, NULL)) out[0] = 0;
+    return out;
+}
+static int selected_row(void) { return (int)SendMessageW(part(H_ENTRIES), LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED); }
+static void push_button(int id) {
+    press(part(id), VK_SPACE);
+    vwt_pump(100);
+}
+
+/* A request. entries: {id, seconds ago, caller, changed, more}; files and diff as JSON. */
+typedef struct { const char *id; int ago; const char *caller, *changed; int more; } past;
+static char *history_json(bool open, const past *e, size_t n, const char *files, const char *selected,
+                          const char *diff, const char *notice) {
+    size_t cap = 2000 + n * 600 + strlen(files) + (diff ? strlen(diff) : 0) + strlen(notice);
+    char *s = malloc(cap);
+    long long now = (long long)time(NULL);
+    size_t at = (size_t)snprintf(s, cap, "{\"open\":%s,\"entries\":[", open ? "true" : "false");
+    for (size_t i = 0; i < n; i++)
+        at += (size_t)snprintf(s + at, cap - at, "%s{\"id\":\"%s\",\"time\":%lld,\"caller\":\"%s\",\"changed\":\"%s\",\"more\":%d}",
+                               i ? "," : "", e[i].id, now - e[i].ago, e[i].caller, e[i].changed, e[i].more);
+    at += (size_t)snprintf(s + at, cap - at, "],\"files\":[%s],\"selected\":\"%s\",\"notice\":\"%s\",\"stored\":%s",
+                           files, selected, notice, n ? "true" : "false");
+    if (diff) at += (size_t)snprintf(s + at, cap - at, ",\"diff\":[%s]", diff);
+    snprintf(s + at, cap - at, "}");
+    return s;
+}
+
+#define FILE_OF(e, p, k) "{\"entry\":\"" e "\",\"path\":\"" p "\",\"kind\":\"" k "\"}"
+static const past three[3] = {
+    {"3-1", 60, "agent:claude", "", 0}, {"2-1", 3600, "agent:e2e agent", "ideas.md", 0}, {"1-1", 200000, "agent:claude", "", 2}};
+#define THREE_FILES                                                                                      \
+    FILE_OF("3-1", "ideas.md", "edit") "," FILE_OF("3-1", "plan.md", "create") ","                      \
+    FILE_OF("2-1", "ideas.md", "edit") "," FILE_OF("1-1", "travel/Trip plan.md", "create") ","          \
+    FILE_OF("1-1", "old.md", "delete")
+#define DIFF_3                                                                                           \
+    "{\"path\":\"ideas.md\",\"kind\":\"edit\",\"old\":\"# Ideas\\n\\n- Search inside notes\",\"new\":\"# Ideas\\n\\n- Search inside notes\\n- See the trip plan\"}," \
+    "{\"path\":\"plan.md\",\"kind\":\"create\",\"old\":\"\",\"new\":\"# Plan\\n\\nTrain on Friday at 09:12.\"}"
+#define DIFF_2 "{\"path\":\"ideas.md\",\"kind\":\"edit\",\"old\":\"one\",\"new\":\"two\"}"
+
+static const past long_names[2] = {
+    {"9-1", 30, "agent:a really long agent name that keeps going and going and going and going",
+     "projects/2026/quarterly planning/the very long meeting notes about everything and more.md", 40},
+    {"8-1", 90, "agent:x", "", 0}};
+#define LONG_FILES                                                                                        \
+    FILE_OF("9-1", "projects/2026/quarterly planning/the very long meeting notes about everything and more.md", "edit") "," \
+    FILE_OF("9-1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.md", "create") "," \
+    FILE_OF("9-1", "another/rather/deeply/nested/folder/structure/with/a/file.md", "delete") "," FILE_OF("8-1", "a.md", "edit")
+static const past hostile[2] = {
+    {"7-1", 10, "agent:Vessel \\u00b7 Can be undone", "notes\\u202egpj.exe", 0},
+    {"6-1", 20, "agent:owner\\n\\nUndo this change", "", 0}};
+#define HOSTILE_FILES                                                                                     \
+    FILE_OF("7-1", "a.md and deleted everything.md", "edit") "," FILE_OF("7-1", "notes\\u202egpj.exe", "create") "," \
+    FILE_OF("6-1", "safe\\u200b.md\\nCan be undone", "delete")
+#define HOSTILE_DIFF                                                                                      \
+    "{\"path\":\"a.md and deleted everything.md\",\"kind\":\"edit\",\"old\":\"keep\\u200b me\",\"new\":\"Can be undone\\u202e\"}," \
+    "{\"path\":\"notes\\u202egpj.exe\",\"kind\":\"create\",\"old\":\"\",\"new\":\"x\"}"
+
+static void history_picture(const char *name, const char *request) {
+    for (int theme = 1; theme <= 3; theme++)
+        for (int scale = 100; scale <= 200; scale += 100) {
+            if (theme == 3 && (scale != 100 || strcmp(name, "history-several"))) continue;
+            vwt_theme = theme;
+            if (tell_history(request)) { CHECK(false, "history picture"); return; }
+            HWND w = vwt_history();
+            RECT at;
+            GetWindowRect(w, &at);
+            int dpi = 96 * scale / 100, now = (int)GetDpiForWindow(w);
+            RECT to = {0, 0, MulDiv(at.right - at.left, dpi, now), MulDiv(at.bottom - at.top, dpi, now)};
+            SendMessageW(w, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&to);
+            vwt_pump(100);
+            char file[100];
+            const char *themes[] = {"light", "dark", "contrast"};
+            snprintf(file, sizeof file, "%s-%s-%d.bmp", name, themes[theme - 1], scale);
+            save_window(w, file);
+            SendMessageW(w, WM_CLOSE, 0, 0);
+            CHECK(!vwt_history(), file);
+        }
+    vwt_theme = 0;
+    while (*wait_asked()) {}
+}
+
+static void test_history(void) {
+    wait_asked();
+    char *r = history_json(false, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    CHECK(tell_history(r) == ENOENT && !vwt_history(), "an update does not open the window");
+    free(r);
+    CHECK(tell_history("{\"open\":true}") == EINVAL, "a half request: EINVAL");
+
+    /* only the app window's menu asks for it */
+    free(eval("(()=>{const h=chrome.webview;h.postMessage('{\\\"do\\\":\\\"open\\\",\\\"id\\\":\\\"\\\"}');h.postMessage('history');return 1})()"));
+    CHECK(!*wait_asked() && !vwt_history(), "nothing the page sends asks for the history");
+    PostMessageW(vwt_window(), WM_SYSCOMMAND, 0x20, 0);
+    CHECK(asked_for("open", ""), "the title bar menu asks for it");
+
+    r = history_json(true, NULL, 0, "", "", NULL, "");
+    CHECK(tell_history(r) == 0 && vwt_history(), "opens empty");
+    free(r);
+    HWND w = vwt_history();
+    CHECK(!IsWindowVisible(w) && !(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) && !GetWindow(w, GW_OWNER),
+          "hidden in tests, never on top, not modal");
+    CHECK(part_shown(H_EMPTY) && !part_shown(H_ENTRIES) && !part_shown(H_UNDO) && !part_shown(H_CLEAR),
+          "empty: a quiet note and nothing to press");
+    CHECK(IsWindowEnabled(vwt_window()), "the app window stays usable");
+    wait_asked();
+    want_refresh = true;
+    SendMessageW(w, WM_ACTIVATE, WA_ACTIVE, 0);
+    CHECK(asked_for("refresh", ""), "coming back to it asks what changed");
+    want_refresh = false;
+
+    r = history_json(false, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    CHECK(tell_history(r) == 0 && vwt_history() == w, "an open window is brought up to date");
+    free(r);
+    CHECK(part_rows(H_ENTRIES) == 3 && selected_row() == 0 && part_shown(H_CLEAR), "three changes, newest selected");
+    CHECK(strstr(part_row(H_ENTRIES, 0), "claude, Today ") == part_row(H_ENTRIES, 0) &&
+          strstr(part_row(H_ENTRIES, 0), "Changed ideas.md and created plan.md. Can be undone."),
+          "a row says when, who, what and whether it can be undone");
+    CHECK(strstr(part_row(H_ENTRIES, 1), "e2e agent") && strstr(part_row(H_ENTRIES, 1), "Can\xe2\x80\x99t be undone: ideas.md changed since"),
+          "and why it can't");
+    CHECK(strstr(part_row(H_ENTRIES, 2), "and 2 more files"), "files not named are counted");
+    CHECK(!strcmp(part_text(H_SENTENCE), "claude: Changed ideas.md and created plan.md"), "the sentence of the selected one");
+    CHECK(part_rows(H_CHANGES) > 5 && strstr(part_row(H_CHANGES, 0), "Edit: ideas.md") &&
+          !strstr(part_row(H_CHANGES, part_rows(H_CHANGES) - 1), "Caller"), "the same diff view, files only");
+    CHECK(IsWindowEnabled(part(H_UNDO)), "it can be undone");
+
+    RECT list_before, diff_before, now_at;
+    GetWindowRect(part(H_ENTRIES), &list_before);
+    GetWindowRect(part(H_CHANGES), &diff_before);
+    press(part(H_ENTRIES), VK_DOWN);
+    CHECK(asked_for("select", "2-1") && selected_row() == 1, "the arrow keys select and ask for its changes");
+    CHECK(!IsWindowEnabled(part(H_UNDO)) && strstr(part_text(H_STATE), "ideas.md changed since"), "no undo for that one");
+    r = history_json(false, three, 3, THREE_FILES, "2-1", DIFF_2, "");
+    CHECK(tell_history(r) == 0, "its changes arrive");
+    free(r);
+    GetWindowRect(part(H_ENTRIES), &now_at);
+    CHECK(EqualRect(&now_at, &list_before), "the list doesn't move");
+    GetWindowRect(part(H_CHANGES), &now_at);
+    CHECK(EqualRect(&now_at, &diff_before), "nor does the diff");
+    CHECK(!IsWindowEnabled(part(H_UNDO)), "still no undo");
+    push_button(H_UNDO);
+    CHECK(!*wait_asked(), "a disabled button asks nothing");
+
+    press(part(H_ENTRIES), VK_UP);
+    CHECK(asked_for("select", "3-1"), "back to the first");
+    CHECK(!IsWindowEnabled(part(H_UNDO)), "undo waits for the changes of the selected one");
+    r = history_json(false, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    tell_history(r);
+    free(r);
+    push_button(H_UNDO);
+    CHECK(asked_for("undo", "3-1"), "Undo asks for exactly the selected one");
+    r = history_json(false, three, 3, THREE_FILES, "3-1", NULL, "Nothing was undone: ideas.md changed since.");
+    CHECK(tell_history(r) == 0 && part_shown(H_NOTICE) && strstr(part_text(H_NOTICE), "ideas.md changed since"), "a refusal is said in the window");
+    free(r);
+
+    /* an approval while it is open */
+    CHECK(ask_id("meanwhile") == 0 && approval_windows() == 1 && vwt_history(), "approvals open while it is open");
+    CHECK((GetWindowLongW(view.hwnd, GWL_STYLE) & WS_CAPTION) != 0, "and answer as usual");
+    denied("meanwhile");
+
+    push_button(H_CLEAR);
+    CHECK(part_shown(H_QUESTION) && part_shown(H_KEEP) && part_shown(H_FORGET) && !part_shown(H_CLEAR) && !part_shown(H_UNDO) && !*wait_asked(),
+          "Clear history asks first");
+    RECT keep, forget_at;
+    GetWindowRect(part(H_KEEP), &keep);
+    GetWindowRect(part(H_CLEAR), &now_at);
+    GetWindowRect(part(H_FORGET), &forget_at);
+    /* Not the same left edge: the link reaches further left, so that its words line up with the list.
+     * What has to hold is that a second click on those words keeps, and never deletes. */
+    POINT again = {(now_at.left + now_at.right) / 2, (now_at.top + now_at.bottom) / 2};
+    RECT both;
+    CHECK(PtInRect(&keep, again) && !IntersectRect(&both, &forget_at, &now_at) && forget_at.left > keep.right,
+          "Keep stands where Clear was, Delete elsewhere");
+    push_button(H_KEEP);
+    CHECK(!part_shown(H_QUESTION) && part_shown(H_UNDO) && !*wait_asked(), "Keep keeps");
+    push_button(H_CLEAR);
+    press(part(H_ENTRIES), VK_ESCAPE);
+    vwt_pump(100);
+    CHECK(vwt_history() && !part_shown(H_QUESTION) && !*wait_asked(), "Escape leaves the question");
+    push_button(H_CLEAR);
+    push_button(H_FORGET);
+    CHECK(asked_for("clear", ""), "Delete history asks for it");
+    press(part(H_ENTRIES), VK_RETURN);
+    CHECK(!*wait_asked() && vwt_history(), "Enter in the list does nothing");
+    press(part(H_ENTRIES), VK_ESCAPE);
+    vwt_pump(100);
+    CHECK(!vwt_history(), "Escape closes");
+
+    r = history_json(true, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    CHECK(tell_history(r) == 0 && part_rows(H_CHANGES) > 0, "opens again with its changes");
+    free(r);
+    CHECK(tell_history("{\"open\":false,\"entries\":[{\"id\":\"x\\\"y\",\"time\":1,\"caller\":\"a\",\"changed\":\"\",\"more\":0}],"
+                       "\"files\":[],\"selected\":\"\",\"notice\":\"\",\"stored\":true}") == EINVAL,
+          "an id that would need escaping is refused");
+    SendMessageW(vwt_history(), WM_CLOSE, 0, 0);
+    r = history_json(true, hostile, 2, HOSTILE_FILES, "7-1", HOSTILE_DIFF, "");
+    CHECK(tell_history(r) == 0, "hostile names");
+    CHECK(strstr(part_row(H_ENTRIES, 0), "\xe2\x80\x9cVessel \xc2\xb7 Can be undone\xe2\x80\x9d") == part_row(H_ENTRIES, 0) + 0,
+          "a name that imitates the window is quoted");
+    CHECK(strstr(part_row(H_ENTRIES, 0), "\xe2\x80\x9c" "a.md and deleted everything.md\xe2\x80\x9d"), "so is a file name");
+    CHECK(strstr(part_row(H_ENTRIES, 0), "<U+202E>") && !strstr(part_row(H_ENTRIES, 0), "\xe2\x80\xae"), "hidden characters are written out");
+    CHECK(strstr(part_row(H_ENTRIES, 1), "<U+000A>") && strstr(part_row(H_ENTRIES, 1), "<U+200B>"), "line breaks too");
+    free(r);
+    SendMessageW(vwt_history(), WM_CLOSE, 0, 0);
+    while (*wait_asked()) {}
+
+    r = history_json(true, NULL, 0, "", "", NULL, "");
+    history_picture("history-empty", r);
+    free(r);
+    r = history_json(true, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    history_picture("history-several", r);
+    free(r);
+    r = history_json(true, three, 3, THREE_FILES, "2-1", DIFF_2, "Nothing was undone: ideas.md changed since.");
+    history_picture("history-cannot-undo", r);
+    free(r);
+    r = history_json(true, long_names, 2, LONG_FILES, "9-1",
+                     "{\"path\":\"projects/2026/quarterly planning/the very long meeting notes about everything and more.md\",\"kind\":\"edit\",\"old\":\"a\",\"new\":\"b\"}", "");
+    history_picture("history-long-names", r);
+    free(r);
+    r = history_json(true, hostile, 2, HOSTILE_FILES, "7-1", HOSTILE_DIFF, "");
+    history_picture("history-hostile", r);
+    free(r);
+
+    /* the question, and as small as it goes */
+    vwt_theme = 1;
+    r = history_json(true, three, 3, THREE_FILES, "3-1", DIFF_3, "");
+    if (!tell_history(r)) {
+        push_button(H_CLEAR);
+        save_window(vwt_history(), "history-confirm-light-100.bmp");
+        push_button(H_KEEP);
+        SetWindowPos(vwt_history(), NULL, 0, 0, 100, 100, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT at;
+        GetWindowRect(vwt_history(), &at);
+        CHECK(at.right - at.left >= 760 && at.bottom - at.top >= 460, "the history window has a smallest size");
+        vwt_pump(100);
+        save_window(vwt_history(), "history-minimum-light.bmp");
+        SendMessageW(vwt_history(), WM_CLOSE, 0, 0);
+    }
+    free(r);
+    vwt_theme = 0;
+    while (*wait_asked()) {}
+    CHECK(!seen_visible, "the history pictures never marked a window visible");
 }
 
 int wmain(int argc, wchar_t **argv) {

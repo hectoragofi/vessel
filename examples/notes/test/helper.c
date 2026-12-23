@@ -14,6 +14,9 @@
  *   helper approve-kill <hwnd> <pid> <history folder> <delay ms>
  *                                   approves, and kills the app that long after it starts applying
  *   helper close <pid> / undo <pid> the app window's close button and its menu's Undo
+ *   helper history-open <pid>       the menu's "Agent changes"
+ *   helper history <pid>            that window: hwnd|visible|rows|diff rows|undo enabled|sentence|state|notice|parts shown
+ *   helper key <hwnd> <id> up|down|space|escape    a key to one of its controls
  *   helper usage <pid>              processes, CPU time in ms, working set and private bytes of a tree
  */
 #define COBJMACROS
@@ -23,6 +26,7 @@
 #include <string.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include <commctrl.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 
@@ -308,6 +312,37 @@ int wmain(int argc, wchar_t **argv) {
             print_text(found[i], 101);
             putchar('\n');
         }
+        return 0;
+    }
+    if (!wcscmp(argv[1], L"history-open")) {
+        find_windows(number, L"VesselWindow");
+        return found_count == 1 && PostMessageW(found[0], WM_SYSCOMMAND, 0x20, 0) ? 0 : 1;
+    }
+    if (!wcscmp(argv[1], L"history")) {
+        find_windows(number, L"VesselHistory");
+        for (int i = 0; i < found_count; i++) {
+            HWND w = found[i];
+            printf("%llu|%d|%d|%d|%d", (unsigned long long)(uintptr_t)w, IsWindowVisible(w) != 0,
+                   (int)SendMessageW(GetDlgItem(w, 200), LVM_GETITEMCOUNT, 0, 0),
+                   (int)SendMessageW(GetDlgItem(w, 203), LVM_GETITEMCOUNT, 0, 0),
+                   IsWindowEnabled(GetDlgItem(w, 204)) != 0);
+            print_text(w, 201);
+            print_text(w, 202);
+            print_text(w, 206);
+            putchar('|');
+            for (int id = 200; id <= 211; id++)
+                if (GetWindowLongW(GetDlgItem(w, id), GWL_STYLE) & WS_VISIBLE) printf("%d ", id);
+            putchar('\n');
+        }
+        return 0;
+    }
+    if (!wcscmp(argv[1], L"key") && argc > 4) {
+        HWND to = GetDlgItem(handle, (int)wcstol(argv[3], NULL, 10));
+        WPARAM vk = !wcscmp(argv[4], L"up") ? VK_UP : !wcscmp(argv[4], L"down") ? VK_DOWN
+                    : !wcscmp(argv[4], L"escape") ? VK_ESCAPE : VK_SPACE;
+        if (!to) return 1;
+        PostMessageW(to, WM_KEYDOWN, vk, 1);
+        PostMessageW(to, WM_KEYUP, vk, (LPARAM)0xc0000001);
         return 0;
     }
     if (!wcscmp(argv[1], L"press") && argc > 3) return press(handle, !wcscmp(argv[3], L"approve"));

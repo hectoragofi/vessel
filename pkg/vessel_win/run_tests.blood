@@ -40,3 +40,28 @@ test "an approval request says who asks, and only the page is the page" {
     let page = approval_request(vessel.ApprovalView { id: "a2", caller: "ui", command: "notes.save", args: "{}", changes: [] })
     assert page.contains("\"source\":\"page\"") && page.contains("no file changes")
 }
+
+priv fn entry(id: str, files: u64) -> vessel.HistoryEntry {
+    let list: Vec<vessel.HistoryFile> = []
+    for i in 0..files { list.push(vessel.HistoryFile { path: "f$i", kind: "edit" }) }
+    vessel.HistoryEntry { id: id.clone(), time: 7, caller: "agent:claude", command: "c", files: move list, changed: "" }
+}
+
+test "the history window is given a few files of each entry and counts the rest" {
+    let history: Vec<vessel.HistoryEntry> = [entry("2-7", 9), entry("1-7", 1)]
+    let request = history_request(history.view_of(), "1-7", "", true, true)
+    assert request.contains("\"open\":true") && request.contains("\"selected\":\"1-7\"")
+    assert request.contains("\"id\":\"2-7\",\"time\":7,\"caller\":\"agent:claude\",\"changed\":\"\",\"more\":3")
+    assert request.contains("\"path\":\"f5\"") && !request.contains("\"path\":\"f6\"")
+    assert !request.contains("\"diff\"")
+    let changes: Vec<vessel.ChangeView> = [vessel.ChangeView { path: "f0", kind: "edit", old: "a", new: "b" }]
+    let full = with_changes(request, changes.view_of())
+    assert full.ends_with(",\"diff\":[{\"path\":\"f0\",\"kind\":\"edit\",\"old\":\"a\",\"new\":\"b\"}]}")
+}
+
+test "the selection stays, and after an undo moves to the entry below" {
+    let history: Vec<vessel.HistoryEntry> = [entry("3", 1), entry("2", 1), entry("1", 1)]
+    assert still_picked(history.view_of(), "2") == "2" && still_picked(history.view_of(), "gone") == "3"
+    assert still_picked([], "2") == ""
+    assert next_picked(history.view_of(), "2") == "1" && next_picked(history.view_of(), "1") == "2"
+}

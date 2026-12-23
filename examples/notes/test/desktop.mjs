@@ -255,6 +255,42 @@ async function section(name, work) {
   }
 }
 
+// ---- the history window ----------------------------------------------------------------------
+const historyWindow = () => windows().find(w => w.cls === 'VesselHistory')
+const historyGone = () => until('the history window is gone', () => !historyWindow())
+/** Right-clicks the title bar and picks "Agent changes". */
+async function openHistory(app) {
+  const [x, y] = hmust('caption', app.hwnd).split('\t').map(Number)
+  hmust('click', x, y, 'right')
+  const item = await until('the menu item', () => { const r = h('menu', 'Agent changes'); return r.status === 0 && r.out })
+  click(...item.split('\t').map(Number))
+  return until('the history window', historyWindow)
+}
+/** A row of the list of changes, by words a screen reader hears. */
+const row = (window, words, ms) => element(window.hwnd, e => /item/i.test(e.type) && e.name.includes(words), ms)
+const spoken = (window, words) => element(window.hwnd, e => e.name.includes(words))
+const part = (window, id) => controls(window.hwnd)[id]
+/** Nothing of the window hangs over its edge. */
+function whole(label, window) {
+  const out = Object.entries(controls(window.hwnd)).filter(([, c]) => c.visible &&
+    (c.l < window.l || c.t < window.t || c.r > window.r + 4 || c.b > window.b + 4))
+  check(`${label}: the history window is wholly on the screen with everything inside it`,
+    insideScreen(window) && out.length === 0, JSON.stringify({ window, out }))
+}
+/** An agent's three changes, approved with the mouse: an edit, then a new note, then a delete. */
+async function threeChanges(f, bot) {
+  const changes = [
+    () => bot.save('Trip to Lisbon.md', '# Trip to Lisbon\n\nFly out Friday at 07:15.\nHotel near Alfama.\nBring the camera.\n'),
+    () => bot.save('Ideas.md', '# Ideas\n\nA tiny bakery that only sells one thing a day.\n'),
+    () => bot.remove('Groceries.md'),
+  ]
+  for (const change of changes) {
+    const id = await change()
+    await answer(true)
+    await answered(bot, id, 'applied')
+  }
+}
+
 // ---- the desktop -----------------------------------------------------------------------------
 note(hmust('info'))
 hmust('theme', 'light')
@@ -477,6 +513,111 @@ await section('first start and the page', async () => {
   check('closing with unsaved text saves it', read(f, 'Packing list.md').endsWith(' last words'), read(f, 'Packing list.md'))
 })
 
+await section('the history window', async () => {
+  const f = folders('history')
+  const app = await launch(f, 'history')
+  let window = await openHistory(app)
+  await spoken(window, 'No agent changes')
+  check('history: it opens in front', window.front && !window.topmost, `foreground ${window.front}, topmost ${window.topmost}`)
+  whole('history, empty', window)
+  await shot('history-empty')
+  key('escape')
+  await historyGone()
+  ok('history: Escape closes it when it is empty')
+
+  const bot = await agent(f)
+  await threeChanges(f, bot)
+  window = await openHistory(app)
+  await row(window, 'Deleted Groceries.md')
+  await row(window, 'Created Ideas.md')
+  await row(window, 'Changed \u201cTrip to Lisbon.md')
+  await spoken(window, 'Removed, line 3: coffee')
+  window = historyWindow()
+  whole('history', window)
+  await shot('history-three-changes')
+  const nodes = reader('history', window)
+  check('screen reader: the history window and its buttons have their names', nodes[0].name === 'Agent changes' &&
+    ['Undo this change', 'Clear history\u2026'].every(n => nodes.some(e => e.name === n && /button/i.test(e.type))),
+    JSON.stringify(nodes.map(e => e.name).slice(0, 12)))
+
+  const named = (type, name) => nodes.some(e => type.test(e.type) && e.name === name)
+  check('screen reader: the two lists have names and the sentence is text', named(/^list$/i, 'Agent changes') &&
+    named(/^list$/i, 'What changed') && named(/^text$/i, 'claude: Deleted Groceries.md'), JSON.stringify(nodes.map(e => `${e.type}: ${e.name}`).slice(0, 16)))
+
+  const focused = () => hmust('focus').split('\t')[1]
+  check('history, keyboard: the focus starts on the list of changes', focused() === '200', focused())
+  await shot('history-focus-on-list', 300)
+  key('down')
+  await spoken(window, 'Added, line 3: A tiny bakery')
+  key('tab')
+  check('history, keyboard: Tab moves to what changed', focused() === '203', focused())
+  await shot('history-focus-on-diff', 300)
+  key('tab')
+  check('history, keyboard: Tab again moves to Undo', focused() === '204', focused())
+  await shot('history-focus-on-undo', 300)
+  key('enter')
+  await onDisk(f, 'Ideas.md', null)
+  await until('the page drops it', () => !tree(app.hwnd).some(e => e.name.startsWith('Ideas') && /button/i.test(e.type)))
+  await until('two rows', () => !tree(historyWindow().hwnd).some(e => e.name.includes('Created Ideas.md')))
+  ok('history: Enter on Undo takes back the change in the middle, and the page is told')
+  check('history, keyboard: the focus is not lost after an undo', ['200', '203', '204'].includes(focused()), focused())
+  await shot('history-after-undo')
+
+  // another program edits the note after the list was drawn
+  middle(await row(historyWindow(), 'Changed \u201cTrip to Lisbon.md'))
+  await spoken(window, 'Added, line 3: Fly out Friday at 07:15.')
+  await until('Undo is ready', () => part(window, '204')?.enabled)
+  writeFileSync(join(f.data, 'Trip to Lisbon.md'), 'edited by someone else\n')
+  middle(part(window, '204'))
+  await until('the refusal is shown', () => part(window, '206')?.visible && part(window, '206').text.includes('Trip to Lisbon.md'))
+  await sleep(500)
+  check('history: an undo of a changed file is refused and changes nothing', read(f, 'Trip to Lisbon.md') === 'edited by someone else\n' &&
+    !part(window, '204').enabled, read(f, 'Trip to Lisbon.md'))
+  note(`refusal: "${part(window, '206').text}"`)
+  check('history: the keyboard is not lost when Undo is greyed out', focused() === '200', focused())
+  whole('history, refused', historyWindow())
+  await shot('history-refused')
+
+  middle(part(window, '205'))
+  await until('the question', () => part(window, '209')?.visible)
+  check('history: Clear history asks first, with the focus on Keep', focused() === '208', focused())
+  whole('history, question', historyWindow())
+  await shot('history-clear-question')
+  key('escape')
+  await until('the question is gone', () => !part(window, '209').visible)
+  check('history: Escape leaves the question and keeps the window', !!historyWindow())
+
+  hmust('drag', ...hmust('grip', window.hwnd).split('\t').map(Number), window.l + 100, window.t + 100)
+  await sleep(500)
+  window = historyWindow()
+  const scale = window.dpi / 96
+  check('history: it stops at the smallest size', Math.abs(window.r - window.l - 760 * scale) <= 20 && Math.abs(window.b - window.t - 460 * scale) <= 20,
+    `${window.r - window.l}x${window.b - window.t}`)
+  whole('history, smallest', window)
+  await shot('history-smallest')
+
+  // an approval opens in front of it and answers as usual
+  const id = await bot.remove('Meeting.md')
+  await approval()
+  inFront('with the history open')
+  await shot('history-behind-an-approval')
+  await answer(false)
+  await answered(bot, id, 'denied')
+
+  window = historyWindow()
+  middle(part(window, '205'))
+  await until('the question', () => part(window, '209')?.visible)
+  middle(part(window, '209'))
+  await spoken(window, 'No agent changes')
+  await shot('history-cleared')
+  await closeWindow(window.hwnd)
+  await historyGone()
+  ok('history: Delete history empties it, and the X closes it')
+  check('history: the app keeps running', alive(app.pid))
+  await bot.close()
+  await quit(app)
+})
+
 // ---- other looks -----------------------------------------------------------------------------
 /** The main window, an edit and a delete, under whatever Windows is set to now. */
 async function look(label, { watch = false, menu = false, message = false, reading = false } = {}) {
@@ -516,6 +657,7 @@ async function look(label, { watch = false, menu = false, message = false, readi
   await shot(`${label}-approve-smallest`)
   key('escape')
   await noApproval()
+  await historyLook(label, app, f, bot)
   await bot.close()
   if (message) {
     const second = open(exe, ['--data', f.data, '--state', f.state])
@@ -526,6 +668,40 @@ async function look(label, { watch = false, menu = false, message = false, readi
   }
   await quit(app)
   return app
+}
+
+/** The history window with one change of each state, as it looks now. */
+async function historyLook(label, app, f, bot) {
+  await threeChanges(f, bot)
+  writeFileSync(join(f.data, 'Ideas.md'), 'edited by someone else\n')
+  const folder = join(shots, `opening-history-${label}`)
+  mkdirSync(folder, { recursive: true })
+  const frames = later('frames', 'VesselHistory', folder, 1500)
+  await sleep(300)
+  await openHistory(app)
+  const white = table((await frames).out).map(([, percent]) => +percent)
+  if (label.includes('dark')) {
+    check(`${label}: no white flash while the history window opens`, white.length > 0 && Math.max(...white) < 50, `${Math.max(...white)}% white in one frame`)
+  }
+  let window = historyWindow()
+  await spoken(window, 'Removed, line 3: coffee')
+  whole(label, window)
+  await shot(`${label}-history`)
+  key('down')
+  await spoken(window, 'Added, line 3: A tiny bakery')
+  await shot(`${label}-history-cannot-undo`)
+  key('down')
+  await spoken(window, 'Added, line 3: Fly out Friday at 07:15.')
+  key('tab')
+  key('tab')
+  await shot(`${label}-history-focus`, 300)
+  hmust('drag', ...hmust('grip', window.hwnd).split('\t').map(Number), window.l + 50, window.t + 50)
+  await sleep(500)
+  window = historyWindow()
+  whole(`${label}, smallest`, window)
+  await shot(`${label}-history-smallest`)
+  key('escape')
+  await historyGone()
 }
 
 await section('dark mode', async () => {

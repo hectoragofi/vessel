@@ -1,0 +1,109 @@
+namespace vessel
+
+// What the owner's history window is given. A new `Server` over the same folders is a restart.
+
+priv fn by(mut server: Server, who: str, cmd: str, args: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let r = send(mut server, .Agent { name: who.clone() }, cmd, args)
+    if r.approval is .Some(id) { let _ = server.answer(id, true) }
+}
+
+priv fn listed_kinds(e: HistoryEntry) -> str {
+    let out: Vec<str> = []
+    for f in e.files { out.push("${f.kind} ${f.path}") }
+    std.text.join(out, ", ")
+}
+
+priv fn undo_of(mut server: Server, id: str) -> str needs { std.sys.Fs, std.sys.Clock, Session } {
+    try {
+        let _ = server.undo_entry(id)?
+        "ok"
+    } catch {
+        ApplyError { message, .. } => message.clone(),
+    }
+}
+
+test "the history names who did what, newest first, and leaves the page's saves out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                assert server.history()?.is_empty()
+                by(mut server, "claude", "save", r#"{"path":"a.txt","body":"v1"}"#)
+                by(mut server, "other", "shuffle", "{}")
+                let _ = send(mut server, .Ui, "save", r#"{"path":"page.txt","body":"mine"}"#)
+                let list = server.history()?
+                assert list.len() == 2
+                assert list[0].caller == "agent:other" && list[0].command == "shuffle" && list[0].files.len() == 8
+                assert list[1].caller == "agent:claude" && listed_kinds(list[1]) == "edit a.txt"
+                assert list[1].changed == "a.txt"
+                assert list[0].changed.is_empty()
+                assert list[0].id != list[1].id
+            }
+        }
+    }
+}
+
+test "an entry shows the recorded contents, even after the file changed and after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let first_run = Server.new("/data/audit.log", "/data/state")
+                by(mut first_run, "claude", "save", r#"{"path":"a.txt","body":"v1"}"#)
+                first_run.close()
+                put_disk("/app/a.txt", "someone else's")?
+                let server = Server.new("/data/audit.log", "/data/state")
+                let list = server.history()?
+                assert list.len() == 1 && list[0].changed == "a.txt"
+                let changes = server.history_changes(list[0].id)?
+                assert changes.len() == 1 && changes[0].path == "a.txt" && changes[0].kind == "edit"
+                assert changes[0].old == "one" && changes[0].new == "v1"
+                for id in ["", "nope", "../audit.log"] { assert (try server.history_changes(id)).is_err() }
+            }
+        }
+    }
+}
+
+test "the middle change can be undone, and a refused undo names the file and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                by(mut server, "claude", "save", r#"{"path":"a.txt","body":"v1"}"#)
+                by(mut server, "claude", "save", r#"{"path":"c.txt","body":"v2"}"#)
+                by(mut server, "claude", "save", r#"{"path":"d.txt","body":"v3"}"#)
+                let list = server.history()?
+                let middle = list[1].id.clone()
+                let oldest = list[2].id.clone()
+                assert undo_of(mut server, middle) == "ok"
+                assert disk("/app/c.txt") == "three" && disk("/app/a.txt") == "v1" && disk("/app/d.txt") == "v3"
+                assert server.history()?.len() == 2
+                put_disk("/app/a.txt", "mine")?
+                let before = tree()
+                assert undo_of(mut server, oldest) == "a.txt changed since"
+                assert tree() == before && server.history()?.len() == 2
+                assert server.history_stored()?
+                server.clear_history()?
+                assert !server.history_stored()?
+                assert server.history()?.is_empty() && history().is_empty()
+            }
+        }
+    }
+}
+
+test "history has no protocol message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                for cmd in ["vessel.history", "vessel.history_changes", "vessel.clear_history"] {
+                    assert first(send(mut server, .Ui, cmd, "{}")).contains("unknown_command")
+                    assert first(send(mut server, bot(), cmd, "{}")).contains("unknown_command")
+                }
+            }
+        }
+    }
+}
