@@ -18,6 +18,8 @@ void va_pop(void);
 bool va_filter(MSG *msg);         /* keyboard handling of the approval window */
 void va_deny_all(void);
 void va_clear(void);              /* drops everything, with no answers */
+/* The activation context of the current common controls, or INVALID_HANDLE_VALUE. */
+HANDLE va_modern_controls(void);
 
 #ifdef VESSEL_TEST_HIDDEN
 /* ---- only in the hidden-window test build; the shipped library has none of this ---- */

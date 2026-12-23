@@ -13,6 +13,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
+import { allowDebugPort } from '../../examples/notes/test/debug-port.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '..', '..')
@@ -219,6 +220,7 @@ const todo = f => existsSync(join(f.data, 'todo.md')) ? readFileSync(join(f.data
 try {
   let f = folders('release')
   let port = await freePort()
+  allowDebugPort(`${name}.exe`, port)
   let p = watched(['watch', exe, '--data', f.data, '--state', f.state], { env: { ...process.env, VESSEL_TEST_DEBUG_PORT: String(port) } })
   let pid = await p.pid()
   let { browser, page } = await pageAt(port, 'https://app.vessel.example/')
@@ -265,6 +267,7 @@ try {
   }
   f = folders('trap')
   port = await freePort()
+  allowDebugPort(`${name}.exe`, port)
   p = watched(['watch', exe, '--data', f.data, '--state', f.state],
     { env: { ...process.env, VESSEL_TEST_DEBUG_PORT: String(port), VESSEL_DEV_URL: url, VESSEL_DEV: '1' } })
   pid = await p.pid();
@@ -287,6 +290,7 @@ try {
     npm_config_store_dir: dirname(must('pnpm', ['store', 'path'], { shell: true }).trim()),
   }
   port = await freePort()
+  allowDebugPort(`${name}.exe`, port)
   const env = { ...process.env, ...real, LOCALAPPDATA: local, VESSEL_TEST_DEBUG_PORT: String(port) }
   const devData = join(local, 'Vessel-dev', name, 'data')
   const devState = join(local, 'Vessel-dev', name, 'state')

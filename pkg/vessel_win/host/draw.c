@@ -199,7 +199,7 @@ void vd_button(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, co
     SetTextColor(dc, ink);
     SetBkMode(dc, TRANSPARENT);
     DrawTextW(dc, label, -1, &box,
-              (kind == VD_LINK ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, old);
 }
 

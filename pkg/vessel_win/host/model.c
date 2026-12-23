@@ -486,7 +486,8 @@ vm *vm_build(const vm_input *in) {
                               : "Sent by the agent. Vessel hasn\xe2\x80\x99t checked it.");
     add_line(m, VM_ARG, "Caller", in->caller, strlen(in->caller), 0);
     add_line(m, VM_ARG, "Command", in->command, strlen(in->command), 0);
-    argument(m, "Summary", in->summary);
+    /* With a preview, the list above is the summary. */
+    if (!in->preview) argument(m, "Summary", in->summary);
     argument(m, "Arguments", in->details);
     words(m, in, counts);
 
