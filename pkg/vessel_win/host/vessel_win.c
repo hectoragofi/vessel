@@ -19,6 +19,7 @@
 #define WM_OPEN_EXTERNAL (WM_APP + 1)
 #define CLOSE_TIMER 1
 #define MENU_UNDO 0x0010 /* a system menu id: below 0xF000, low four bits zero */
+#define MENU_HISTORY 0x0020
 #define CLOSE_GRACE_MS 500 /* for the page to save what it still holds */
 
 static struct {
@@ -144,6 +145,7 @@ static void fail(int why) {
 
 static void window_gone(void) {
     va_deny_all(); /* the app is going away: nothing gets approved */
+    vh_close();
     g.hwnd = NULL;
     g.closed = true;
     shut_webview();
@@ -162,6 +164,7 @@ static bool begin_close(HWND hwnd) {
     if (!SetTimer(hwnd, CLOSE_TIMER, CLOSE_GRACE_MS, NULL)) return false;
     g.closing = g.closing_unread = true;
     va_deny_all(); /* the app is going away: nothing gets approved */
+    vh_close();
     ICoreWebView2_PostWebMessageAsString(g.web, L"{\"v\":1,\"event\":\"vessel.closing\",\"data\":null}");
     ShowWindow(hwnd, SW_HIDE);
     return true;
@@ -205,6 +208,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSCOMMAND: /* the title bar's menu: the page and agents can't reach it */
         if ((wp & 0xFFF0) == MENU_UNDO) {
             g.undo_asked = true;
+            return 0;
+        }
+        if ((wp & 0xFFF0) == MENU_HISTORY) {
+            vh_asked();
             return 0;
         }
         break;
@@ -558,7 +565,8 @@ static bool make_window(const wchar_t *title, int width, int height) {
     g.hwnd = hwnd;
     HMENU menu = GetSystemMenu(hwnd, FALSE);
     if (!menu || !AppendMenuW(menu, MF_SEPARATOR, 0, NULL) ||
-        !AppendMenuW(menu, MF_STRING, MENU_UNDO, L"Undo last agent change"))
+        !AppendMenuW(menu, MF_STRING, MENU_UNDO, L"Undo last agent change") ||
+        !AppendMenuW(menu, MF_STRING, MENU_HISTORY, L"Agent changes"))
         return false;
     /* width and height are the page area in 96-DPI units */
     UINT dpi = GetDpiForWindow(hwnd);
@@ -718,7 +726,7 @@ static bool waitable(void) {
 }
 
 static void dispatch(MSG *msg) {
-    if (va_filter(msg)) return;
+    if (va_filter(msg) || vh_filter(msg)) return;
     TranslateMessage(msg);
     DispatchMessageW(msg);
 }
@@ -749,6 +757,15 @@ int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind, int64_t timeout
             g.undo_asked = false;
             *kind = VESSEL_WIN_UNDO;
             return 0;
+        }
+        const char *asked = vh_peek();
+        if (asked) {
+            size_t len = strlen(asked);
+            if (len > cap) { errno = ERANGE; return -1; }
+            memcpy(out, asked, len);
+            *kind = VESSEL_WIN_HISTORY;
+            vh_pop();
+            return (int64_t)len;
         }
         const vq_event *e = vq_peek(&g.queue);
         if (e) {
@@ -793,6 +810,7 @@ int64_t vessel_win_pending(void) {
     if (!waitable()) return 0;
     const char *answer = va_peek();
     if (answer) return (int64_t)strlen(answer);
+    if (vh_peek()) return (int64_t)strlen(vh_peek());
     const vq_event *e = vq_peek(&g.queue);
     return e ? (int64_t)e->len : 0;
 }
@@ -819,6 +837,7 @@ int32_t vessel_win_send(const uint8_t *json, size_t len) {
 void vessel_win_close(void) {
     if (!vw_thread_ok() || !va_thread_ok()) return;
     va_clear();
+    vh_close();
     if (g.open) reset();
 }
 

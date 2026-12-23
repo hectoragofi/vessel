@@ -72,13 +72,13 @@ static void arm(HWND hwnd) {
 
 /* ---- system parts that are loaded when first needed, so that nothing new has to be linked ---- */
 
-static FARPROC entry(const wchar_t *dll, const char *name) {
+FARPROC vw_entry(const wchar_t *dll, const char *name) {
     HMODULE m = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return m ? GetProcAddress(m, name) : NULL;
 }
 
 /* Version 6 of the common controls, for flat scroll bars, without asking apps for a manifest. */
-static HANDLE modern_controls(void) {
+HANDLE vw_modern_controls(void) {
     static HANDLE context = INVALID_HANDLE_VALUE;
     static bool tried;
     if (!tried) {
@@ -101,12 +101,12 @@ static void apply_theme(HWND hwnd) {
     shown.window_brush = CreateSolidBrush(shown.palette.window);
     shown.note_brush = CreateSolidBrush(vm_preview(shown.item->view) ? shown.palette.window : shown.palette.warn_fill);
     typedef HRESULT(WINAPI * attribute_fn)(HWND, DWORD, LPCVOID, DWORD);
-    attribute_fn attribute = (attribute_fn)(void *)entry(L"dwmapi.dll", "DwmSetWindowAttribute");
+    attribute_fn attribute = (attribute_fn)(void *)vw_entry(L"dwmapi.dll", "DwmSetWindowAttribute");
     BOOL dark = shown.palette.dark;
     if (attribute) attribute(hwnd, 20 /* dark title bar */, &dark, sizeof dark);
     HWND list = item(hwnd, ID_LIST);
     typedef HRESULT(WINAPI * theme_fn)(HWND, LPCWSTR, LPCWSTR);
-    theme_fn theme = (theme_fn)(void *)entry(L"uxtheme.dll", "SetWindowTheme");
+    theme_fn theme = (theme_fn)(void *)vw_entry(L"uxtheme.dll", "SetWindowTheme");
     if (theme) theme(list, shown.palette.dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
     SendMessageW(list, LVM_SETBKCOLOR, 0, shown.palette.paper);
     RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
@@ -505,7 +505,7 @@ static bool control(HWND parent, const wchar_t *cls, const char *text, DWORD sty
 /* Creation order is the Tab order (Deny first), and the note before the list is its label. */
 static bool controls(HWND hwnd, const vm *v) {
     ULONG_PTR cookie = 0;
-    HANDLE context = modern_controls();
+    HANDLE context = vw_modern_controls();
     bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
     typedef BOOL(WINAPI * init_fn)(const INITCOMMONCONTROLSEX *);
     HMODULE library = LoadLibraryW(L"comctl32.dll");

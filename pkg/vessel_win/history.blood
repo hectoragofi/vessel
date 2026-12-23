@@ -1,0 +1,192 @@
+// What the "Agent changes" window is given, and what its buttons do. The window decides nothing:
+// the core says what can be undone and does it.
+namespace vessel_win
+
+/// Files of one change named to the window. It counts the rest.
+priv const FILES_EACH: u64 = 6
+/// How soon after the last update the window is brought up to date again.
+priv const SETTLE_NS: u64 = 500_000_000
+
+@derive(std.Json)
+priv struct Entry {
+    priv id: str
+    priv time: u64
+    priv caller: str
+    priv changed: str
+    priv more: u64
+}
+
+@derive(std.Json)
+priv struct File {
+    priv entry: str
+    priv path: str
+    priv kind: str
+}
+
+@derive(std.Json)
+priv struct Side {
+    priv path: str
+    priv kind: str
+    priv old: str
+    priv new: str
+}
+
+@derive(std.Json)
+priv struct Shown {
+    priv open: bool
+    priv entries: Vec<Entry>
+    priv files: Vec<File>
+    priv selected: str
+    priv notice: str
+    priv stored: bool
+}
+
+/// The request for `vessel_win_history`, without the selected entry's changes.
+pub fn history_request(history: [vessel.HistoryEntry], selected: str, notice: str, open: bool, stored: bool) -> str {
+    let entries: Vec<Entry> = []
+    let files: Vec<File> = []
+    for e in history {
+        let named: u64 = std.num.min(e.files.len(), FILES_EACH)
+        for i in 0..named {
+            files.push(File { entry: e.id.clone(), path: e.files[i].path.clone(), kind: e.files[i].kind.clone() })
+        }
+        entries.push(Entry {
+            id: e.id.clone(),
+            time: e.time,
+            caller: e.caller.clone(),
+            changed: e.changed.clone(),
+            more: e.files.len() - named,
+        })
+    }
+    std.json.encode(Shown {
+        open,
+        entries: move entries,
+        files: move files,
+        selected: selected.clone(),
+        notice: notice.clone(),
+        stored,
+    })
+}
+
+/// [[history_request]] with what the selected entry did.
+pub fn with_changes(request: str, changes: [vessel.ChangeView]) -> str {
+    let sides: Vec<Side> = []
+    for c in changes {
+        sides.push(Side { path: c.path.clone(), kind: c.kind.clone(), old: c.old.clone(), new: c.new.clone() })
+    }
+    "${request[0..request.len() - 1]},\"diff\":${std.json.encode(move sides)}}"
+}
+
+/// The entry to show: the one picked if it is still there, else the newest.
+pub fn still_picked(history: [vessel.HistoryEntry], picked: str) -> str {
+    for e in history {
+        if e.id == picked { return picked.clone() }
+    }
+    if history.is_empty() { "" } else { history[0].id.clone() }
+}
+
+/// The entry below the one that goes, so the list doesn't jump after an undo.
+pub fn next_picked(history: [vessel.HistoryEntry], gone: str) -> str {
+    for i in 0..history.len() {
+        if history[i].id != gone { continue }
+        if i + 1 < history.len() { return history[i + 1].id.clone() }
+        if i > 0 { return history[i - 1].id.clone() }
+    }
+    ""
+}
+
+/// What the loop remembers about the window.
+struct HistoryView {
+    priv open: bool = false
+    priv picked: str = ""
+    /// The entry whose changes the window has.
+    priv has: str = ""
+    priv notice: str = ""
+    /// The last request without changes, so that nothing is sent twice.
+    priv last: str = ""
+    priv stale: bool = false
+    priv at: u64 = 0
+}
+
+fn HistoryView.new() -> HistoryView { HistoryView {} }
+
+/// Gives the window what the history is now. `open` brings it up if it isn't there.
+priv fn present(mut view: HistoryView, mut server: vessel.Server, open: bool)
+    needs { Native, std.sys.Fs, std.sys.Clock, vessel.Session } {
+    view.stale = false
+    view.at = std.sys.Clock.now()
+    let history: Vec<vessel.HistoryEntry> = []
+    let stored: bool = false
+    try {
+        history = server.history()?
+        stored = server.history_stored()?
+    } catch {
+        vessel.ApplyError { message, .. } => view.notice = "The history can't be shown: $message.",
+    }
+    view.picked = still_picked(history.view_of(), view.picked)
+    let request: str = history_request(history.view_of(), view.picked, view.notice, open, stored)
+    let wanted: bool = view.picked != view.has && !view.picked.is_empty()
+    if !open && !wanted && request == view.last { return }
+    view.last = request.clone()
+    if wanted {
+        let changes: Vec<vessel.ChangeView> = []
+        try {
+            changes = server.history_changes(view.picked)?
+        } catch {
+            vessel.ApplyError { .. } => {}
+        }
+        if show_history(with_changes(request, changes.view_of())) {
+            view.has = view.picked.clone()
+            view.open = true
+            return
+        }
+    }
+    // Without changes, so that too large a change still leaves the list.
+    view.open = show_history(request)
+}
+
+/// Does what the owner asked for in the menu or the window. Answers messages for the page.
+fn asked_history(mut view: HistoryView, mut server: vessel.Server, action: str, id: str)
+    -> Vec<str> needs { Native, std.sys.Fs, std.sys.Clock, vessel.Session } {
+    let page: Vec<str> = []
+    if action == "open" {
+        view.has = ""
+        view.notice = ""
+        present(mut view, mut server, true)
+        return page
+    }
+    if action == "select" {
+        view.picked = id.clone()
+        view.notice = ""
+    } else if action == "undo" {
+        try {
+            let before = server.history()?
+            let response = server.undo_entry(id)?
+            for m in response.messages { page.push(m.clone()) }
+            view.picked = next_picked(before.view_of(), id)
+            view.notice = ""
+        } catch {
+            vessel.ApplyError { message, .. } => {
+                view.picked = id.clone()
+                view.notice = "Nothing was undone: $message."
+            }
+        }
+    } else if action == "clear" {
+        view.notice = ""
+        try {
+            server.clear_history()?
+        } catch {
+            vessel.ApplyError { message, .. } => view.notice = "The history wasn't cleared: $message.",
+        }
+    }
+    present(mut view, mut server, false)
+    page
+}
+
+/// Brings an open window up to date once things have settled.
+fn follow(mut view: HistoryView, mut server: vessel.Server)
+    needs { Native, std.sys.Fs, std.sys.Clock, vessel.Session } {
+    if !view.open || !view.stale { return }
+    if std.sys.Clock.now() - view.at < SETTLE_NS { return }
+    present(mut view, mut server, false)
+}

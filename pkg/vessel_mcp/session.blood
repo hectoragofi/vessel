@@ -20,9 +20,13 @@ pub struct Client {
     priv name: str = ""
     /// The approval ids this connection was given: the only ones it may ask about.
     priv owned: Vec<str>
+    /// What this connection may still call.
+    priv calls: vessel.Budget
+    /// Whether its last call was turned away, so that the log says so once.
+    priv limited: bool = false
 }
 
-pub fn Client.new() -> Client { Client { owned: [] } }
+pub fn Client.new() -> Client { Client { owned: [], calls: vessel.Budget.connection() } }
 
 /// What one message led to.
 pub struct Answer {
@@ -242,6 +246,16 @@ priv fn call(mut client: Client, mut server: vessel.Server, tools: [Tool], id: s
     if name == STATUS_TOOL { return status_of(mut client, mut server, id, modern, arguments) }
     for t in tools {
         if t.name != name { continue }
+        let wait = server.admit(mut client.calls)
+        if wait > 0 {
+            if !client.limited {
+                client.limited = true
+                server.note_limited(.Agent { name: client.name.clone() }, t.command)
+            }
+            let unit: str = if wait == 1 { "second" } else { "seconds" }
+            return done(tool_result(id, modern, "rate_limited: too many calls, so this one was not run. Try again in $wait $unit.", true))
+        }
+        client.limited = false
         if !t.read_only && (!may_wait || client.waiting(server) >= MAX_WAITING) {
             return done(tool_result(id, modern, "failed: too many calls are waiting for approval", true))
         }

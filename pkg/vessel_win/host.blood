@@ -9,6 +9,7 @@ pub extern service Native {
     fn send(json: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_send";
     fn ask(request: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_ask";
     fn ask_cancel(id: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_ask_cancel";
+    fn history(json: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_history";
     fn close() = "vessel_win_close";
     fn tell(title: [u8], text: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_tell";
     fn exe_folder(mut out: [u8]) -> i64 fails { std.os.Errno } = "vessel_win_exe_folder";
@@ -29,6 +30,8 @@ pub enum Event {
     Closing
     /// The owner chose "Undo last agent change" in the title bar's menu.
     Undo
+    /// The owner asked for something about the history: see `VESSEL_WIN_HISTORY`.
+    History { action: str, id: str }
     Closed
 }
 
@@ -96,6 +99,22 @@ priv fn decision(bytes: [u8]) -> Option<Decision> {
     .Some(Decision { id: id.clone(), approved })
 }
 
+priv struct Asked {
+    priv action: str
+    priv id: str
+}
+
+priv fn asked(bytes: [u8]) -> Option<Asked> {
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(do_node) = root.get("do") else { return .None }
+    let .Some(action) = do_node.as_str() else { return .None }
+    let .Some(id_node) = root.get("id") else { return .None }
+    let .Some(id) = id_node.as_str() else { return .None }
+    .Some(Asked { action: action.clone(), id: id.clone() })
+}
+
 /// Waits for the next event for at most `timeout_ms`.
 pub fn Events.next(mut events: Events, timeout_ms: i64) -> Event needs { Native } fails { WindowError } {
     let kind: i32 = 0
@@ -126,6 +145,10 @@ pub fn Events.next(mut events: Events, timeout_ms: i64) -> Event needs { Native 
         },
         5 => .Closing,
         6 => .Undo,
+        7 => match asked(bytes.view_of()) {
+            .Some(a) => .History { action: a.action.clone(), id: a.id.clone() },
+            .None => .Idle,
+        },
         _ => .Idle,
     }
 }
@@ -154,6 +177,16 @@ pub fn ask(request: str) -> bool needs { Native } {
 pub fn cancel(id: str) needs { Native } {
     // A failure means it is already gone.
     let _ = try Native.ask_cancel(std.bytes.of_str(id).view_of())
+}
+
+/// Opens or updates the history window with `request`. False if it isn't open (or couldn't be).
+pub fn show_history(request: str) -> bool needs { Native } {
+    try {
+        let _ = Native.history(std.bytes.of_str(request).view_of())?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
 }
 
 pub fn close() needs { Native } {

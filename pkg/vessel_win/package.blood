@@ -21,6 +21,7 @@ Package {
                 "host/draw.c"
                 "host/vessel_win.c"
                 "host/approve.c"
+                "host/history.c"
             ]
             include_dirs: ["host", "host/webview2"]
             c_flags: ["-std=c17", "-D_CRT_SECURE_NO_WARNINGS", "-DUNICODE", "-D_UNICODE"]

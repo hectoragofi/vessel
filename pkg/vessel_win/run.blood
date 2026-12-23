@@ -86,6 +86,7 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
     let events = Events.new()
     let shown: Vec<str> = []
     let closing: bool = false
+    let view = HistoryView.new()
     loop {
         let wait: i64 = if !closing && endpoint.connections() > 0 { CONNECTED_MS } else { IDLE_MS }
         let event: Event = try {
@@ -102,18 +103,27 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
                 let response = server.handle(.Ui, bytes.view_of())
                 deliver(response.messages.view_of())
                 if response.approval is .Some(id) { show(mut server, id, mut shown) }
+                view.stale = true
             }
             // Only the approval window makes these.
             .Answer { id, approved } => {
                 let response = server.answer(id, approved)
                 deliver(response.messages.view_of())
+                view.stale = true
             }
             .Closing => {
                 closing = true
                 // Agents are cut off at once, with what they left waiting. The page may still save.
                 for id in endpoint.close(mut server) { cancel(id) }
             }
-            .Undo => undo(mut server, title),
+            .Undo => {
+                undo(mut server, title)
+                view.stale = true
+            }
+            // Only the app window's menu and the history window make these.
+            .History { action, id } => {
+                if !closing { deliver(asked_history(mut view, mut server, action, id).view_of()) }
+            }
             .Closed => break,
             .Ready => {}
             .Idle => {}
@@ -127,6 +137,7 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
             for id in polled.approvals { show(mut server, id, mut shown) }
         }
         sweep(server, mut shown)
+        if !closing { follow(mut view, mut server) }
     }
     let _ = endpoint.close(mut server)
 }

@@ -15,7 +15,7 @@ function Invoke-Tool($exe) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
-$objs = foreach ($name in 'json', 'policy', 'text', 'queue', 'model', 'draw', 'vessel_win', 'approve') {
+$objs = foreach ($name in 'json', 'policy', 'text', 'queue', 'model', 'draw', 'vessel_win', 'approve', 'history') {
     Invoke-Tool clang.exe @cflags -c "$root\host\$name.c" -o "$out\obj\$name.obj" | Out-Host
     "$out\obj\$name.obj"
 }
@@ -28,7 +28,7 @@ if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
 
 # demo.exe and hidden.exe try the development address, so they use their own -DVESSEL_DEV objects.
 New-Item -ItemType Directory -Force "$out\dev" | Out-Null
-$dobjs = foreach ($name in 'vessel_win', 'approve') {
+$dobjs = foreach ($name in 'vessel_win', 'approve', 'history') {
     Invoke-Tool clang.exe @cflags -DVESSEL_DEV -c "$root\host\$name.c" -o "$out\dev\$name.obj" | Out-Host
     "$out\dev\$name.obj"
 }
@@ -38,7 +38,7 @@ Copy-Item "$root\test\web\*" "$out\demo\web" -Force
 Copy-Item "$root\test\serve.ps1" "$out\demo" -Force
 # The hidden-window test build: its own objects, never part of vessel_win.lib.
 New-Item -ItemType Directory -Force "$out\hidden" | Out-Null
-$hobjs = foreach ($name in 'vessel_win', 'approve') {
+$hobjs = foreach ($name in 'vessel_win', 'approve', 'history') {
     Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN -DVESSEL_DEV -c "$root\host\$name.c" -o "$out\hidden\$name.obj" | Out-Host
     "$out\hidden\$name.obj"
 }
@@ -47,7 +47,7 @@ Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN "$root\test\hidden.c" @hobjs 
 # The released library must refuse everything meant for development. Compiled as released but with
 # hidden windows, so a mistake here can't put a window on the screen.
 New-Item -ItemType Directory -Force "$out\release" | Out-Null
-$robjs = foreach ($name in 'vessel_win', 'approve') {
+$robjs = foreach ($name in 'vessel_win', 'approve', 'history') {
     Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN -c "$root\host\$name.c" -o "$out\release\$name.obj" | Out-Host
     "$out\release\$name.obj"
 }
@@ -63,6 +63,6 @@ foreach ($file in "$out\obj\vessel_win.obj", "$out\vessel_win.lib") {
         throw "$file reads VESSEL_DEV_URL"
     }
 }
-$hooks = & "$llvm\llvm-nm.exe" "$out\obj\vessel_win.obj" "$out\obj\approve.obj" | Select-String 'vwt_'
+$hooks = & "$llvm\llvm-nm.exe" "$out\obj\vessel_win.obj" "$out\obj\approve.obj" "$out\obj\history.obj" | Select-String 'vwt_'
 if ($hooks) { throw "test hooks in the normal build: $hooks" }
 'build ok'

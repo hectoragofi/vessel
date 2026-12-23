@@ -41,6 +41,7 @@ typedef struct {
     const vt_change *changes;
     size_t count;
     bool preview, page; /* page: the app's own page is asking, not an agent */
+    bool bare;          /* the files only, without what the caller sent: the history window */
 } vm_input;
 
 typedef struct vm vm;
@@ -65,5 +66,15 @@ size_t vm_files(const vm *m);
 size_t vm_file_row(const vm *m, size_t file); /* the row of its header */
 /* What a screen reader says for row i: plain text, NUL-terminated, cut to cap. */
 void vm_spoken(const vm *m, size_t i, char *out, size_t cap);
+
+/* ---- words for the history window. Hidden characters are marked with VM_CODE_ON/OFF, and a
+ * name that isn't a plain word is quoted. ---- */
+typedef struct { const char *path, *kind; } vm_file;
+/* The agent behind "agent:<name>". */
+void vm_who(const char *caller, char *out, size_t cap);
+/* "Changed ideas.md and created plan.md"; more = files not listed. */
+void vm_did(const vm_file *files, size_t count, size_t more, char *out, size_t cap);
+/* One path, quoted and cut in the middle like those in vm_did. */
+void vm_path(const char *path, char *out, size_t cap);
 
 #endif

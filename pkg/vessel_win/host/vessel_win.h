@@ -23,6 +23,10 @@ extern "C" {
 #define VESSEL_WIN_CLOSING 5
 /* The owner chose "Undo last agent change" in the title bar's menu; 0 bytes. */
 #define VESSEL_WIN_UNDO 6
+/* The owner asked for something about the history: {"do":"open"|"select"|"undo"|"clear"|
+ * "refresh","id":"..."}. "open" is the title bar's menu item "Agent changes"; the rest come from
+ * that window. */
+#define VESSEL_WIN_HISTORY 7
 
 /* config: {"title","width","height","web_dir","dev_url"?,"data_dir","devtools":bool}.
  * "dev_url" and "devtools": true work only in a development build (compiled with VESSEL_DEV, as
@@ -64,7 +68,17 @@ int32_t vessel_win_ask(const uint8_t *request, size_t len);
  * and the event was not yet read. Returns 0, or -1: ENOENT, EPERM. */
 int32_t vessel_win_ask_cancel(const uint8_t *id, size_t len);
 
-/* Closes the app window and any approval windows. No more events. */
+/* Opens the "Agent changes" window, or brings an open one up to date. It is not modal.
+ * {"open":bool,"entries":[{"id","time","caller","changed","more"}],
+ *  "files":[{"entry","path","kind"}],"selected":"<id>","diff"?:[{"path","kind","old","new"}],
+ *  "notice":"...","stored":bool}
+ * "open": false does nothing unless the window is open. "diff" is what the selected entry did and
+ * is left out when the window already has it. "changed" is "" for an entry that can be undone,
+ * else the file that changed since. Returns 0, or -1: ENOENT (not open and "open" is false),
+ * EINVAL, EMSGSIZE, ENOMEM, EPERM, EIO. */
+int32_t vessel_win_history(const uint8_t *json, size_t len);
+
+/* Closes the app window and any approval and history windows. No more events. */
 void vessel_win_close(void);
 
 /* A plain native message with an OK button, for what the owner has to know outside the app's
