@@ -66,6 +66,7 @@ priv fn copy_vessel(home: str, to: str) needs { std.sys.Fs } fails { Problem } {
             }
         }
     }
+    copy_to(std.path.join(home, "LICENSE"), std.path.join(to, "LICENSE"))?
     // The core's tests use a package that would be fetched. The copy has no tests.
     let manifest: str = std.path.join(to, "pkg/vessel/package.blood")
     let kept: str = ""

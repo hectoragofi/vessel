@@ -5,6 +5,8 @@ page (React), the backend is Blood, and every backend command is also a tool an 
 agent reads freely, but its changes are tried out first, and you approve them in a window of the
 app's own.
 
+![The approval window: claude wants to change 1 note and create 1 note](docs/images/approval.png)
+
 It is Windows only and early. Blood itself is pre-alpha. Read [Known limits](#known-limits) before
 relying on it.
 
@@ -35,6 +37,8 @@ cd my-list
 
 If `blood` isn't on your PATH, use its full path for the first line. The first install of the page's
 packages needs the network.
+
+![The page of the notes app, in its browser preview](docs/images/notes.png)
 
 `examples/notes` is a bigger app: `bin\vessel.exe dev examples\notes`.
 
@@ -144,6 +148,12 @@ Not there, or not tested:
 An app holds its own copy of Vessel in `vessel/`. To update, get the newer Vessel, rebuild
 `vessel.exe`, run `vessel new update` in an empty temporary folder, replace the app's `vessel/` folder
 with `update/vessel/`, and run `vessel build`.
+
+## Licence
+
+[MIT](LICENSE). `pkg/vessel_win/host/webview2/` holds Microsoft's WebView2 SDK files under
+[their own licence](pkg/vessel_win/host/webview2/LICENSE.txt). `vessel new` copies both into your app's
+`vessel/` folder; your own code is yours.
 
 ## Working on Vessel
 
