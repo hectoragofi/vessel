@@ -133,6 +133,17 @@ spec list, the whole `vessel.App` layer (`commands`, `probe`, `run`) and the Typ
 **Waiting never blocks.** The approval window is native but not modal for the core: the page and other calls
 keep working while the owner decides. The core hands out the request, and gets the answer later by id.
 
+**A crash never leaves half a change.** Each change set is first written to a history file in the app's state
+folder, outside the folders that commands can reach, and flushed to disk. It is marked finished only after every
+file is in place. On the next start, an unfinished one is rolled back. A file that matches neither the old nor
+the new version was edited by someone else: leave it alone and report it.
+
+**Files are replaced one at a time, whole.** Write the new bytes to a temporary file beside the target, check the
+target's hash again, then swap it in. If a check fails partway, put back the files already changed.
+
+**Undo survives a restart,** because it reads the same history files. They hold old file contents, so they stay
+on this PC, are limited by count, size and age (30 days), and the owner can clear them.
+
 **Undo is for agent changes.** The core keeps the last 20 applied agent change sets. The page's own saves never
 push one out. Undo is refused with `stale` if a file changed since.
 
@@ -153,10 +164,10 @@ agent can call. It is not a sandbox for hostile native code. Say this in the REA
 
 More known limits, also for the README:
 
-- Another program can change a file, or swap a folder for a junction, between the last check and the write.
-- There is no journal, so a crash while applying can leave part of a change on disk.
+- Another program can still change a file in the moment between its own last check and its replacement. Vessel
+  keeps this moment as short as Blood's file API allows, but can't remove it.
 - Hard links aren't detected, and file permissions and attributes aren't restored.
-- Waiting approvals and undo history are lost on restart.
+- Waiting approvals are lost on restart. The agent has to ask again.
 
 ## Agent access
 
