@@ -1,0 +1,26 @@
+{
+  "name": "vessel-notes-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm run api && vite",
+    "api": "pnpm --dir ../../../js install && pnpm --dir ../../../js build",
+    "build": "pnpm run api && tsc && vite build",
+    "typecheck": "pnpm run api && tsc",
+    "test": "pnpm run api && vitest run"
+  },
+  "dependencies": {
+    "@vessel/api": "link:../../../js",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  }
+}

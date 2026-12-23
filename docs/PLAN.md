@@ -21,6 +21,8 @@ Update this section only with results that were actually run.
 
 - 23 Dec 2026, step 0 done: Blood 0.0.19 (Windows archive from Blood's own CI run 51186235186 on `dev`,
   checksum verified) runs natively here. `blood new`, `check`, `test` and `build` pass. Hello is 78,848 bytes.
+- 23 Dec 2026, JavaScript side built: `js/` passes 47 tests and `examples/notes/web/` passes 13, both rerun by
+  the manager. The app has only run in a headless browser with an in-memory host, never in WebView2.
 
 ## Layout
 
@@ -45,7 +47,16 @@ event     {"v":1,"event":"<name>","data":<json>}
 ```
 
 Codes: `bad_request`, `unknown_command`, `bad_args`, `denied`, `needs_approval`, `stale`,
-`outside_scope`, `failed`, `too_large`. A request over 4 MiB is refused with `too_large`.
+`outside_scope`, `not_found`, `failed`, `too_large`. A request over 4 MiB is refused with `too_large`.
+
+Two events belong to Vessel itself:
+
+- `vessel.waiting`, data `{"id":"<request id>"}`: this call is waiting for the owner's approval. The client
+  stops its timeout for that call. The reply comes after the owner decides, or is `denied` on expiry.
+- `vessel.changed`, data `{"paths":["<path inside the app's folder>"]}`: sent after an agent's approved
+  changes or an undo is applied. An app may send its own events too, such as `notes.changed`.
+
+A client that stops waiting does not cancel the command.
 
 The caller is **never** part of the message. The transport sets it, because a page or an agent could lie.
 
@@ -77,6 +88,10 @@ fallback is a build step that reads `blood map --sig`.
 - A command that says `read` but tries to write fails with `denied`. A label is not trusted by itself.
 - A command that needs network, processes or FFI can't be rehearsed. The approval then shows the exact
   arguments and says plainly that there is no preview.
+
+- Saving over a file takes the hash the caller last read (`base_hash`) and fails with `stale` if the file
+  has changed since. The check and the write happen in one command.
+- Something the page can undo itself, such as deleting a note, is `write`, not `danger`.
 
 ## Rehearsal
 
