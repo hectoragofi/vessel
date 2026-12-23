@@ -208,7 +208,7 @@ static COLORREF code_colour(const vd_palette *p) {
     return p->contrast ? p->ink : p->dark ? RGB(0xf6, 0xe7, 0xbd) : RGB(0x4a, 0x3a, 0x08);
 }
 
-void vd_marked(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, const char *s, HFONT base,
+void vd_marked(HDC dc, const vd_palette *p, const RECT *r, const char *s, HFONT base,
                COLORREF colour, int line, int lines) {
     static wchar_t w[2048];
     HGDIOBJ old = SelectObject(dc, base);

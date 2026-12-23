@@ -304,9 +304,9 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     SelectObject(d->hDC, old);
     vd_text(d->hDC, &at, e->when, shown.fonts.note, quiet, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     RECT who = {r.left, r.top, r.right - size.cx - VD(8, dpi), r.top + VD(18, dpi)};
-    vd_marked(d->hDC, p, &shown.fonts, &who, e->who, shown.fonts.note_strong, ink, VD(18, dpi), 1);
+    vd_marked(d->hDC, p, &who, e->who, shown.fonts.note_strong, ink, VD(18, dpi), 1);
     RECT did = {r.left, r.top + VD(21, dpi), r.right, r.top + VD(57, dpi)};
-    vd_marked(d->hDC, p, &shown.fonts, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 2);
+    vd_marked(d->hDC, p, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 2);
     RECT state = {r.left, r.bottom - VD(16, dpi), r.right, r.bottom};
     vd_text(d->hDC, &state, *e->changed ? "Can\xe2\x80\x99t be undone" : "Can be undone",
             *e->changed ? shown.fonts.note_strong : shown.fonts.note, *e->changed ? warn : quiet,
@@ -322,11 +322,11 @@ static void draw_words(const DRAWITEMSTRUCT *d) {
     if (d->CtlID == ID_SENTENCE) {
         char words[2000];
         snprintf(words, sizeof words, "%s: %s", e->who, e->did);
-        vd_marked(d->hDC, p, &shown.fonts, &d->rcItem, words, shown.fonts.heading, p->ink, VD(23, dpi), 2);
+        vd_marked(d->hDC, p, &d->rcItem, words, shown.fonts.heading, p->ink, VD(23, dpi), 2);
     } else {
         char words[800];
         state_of(e, words, sizeof words);
-        vd_marked(d->hDC, p, &shown.fonts, &d->rcItem, words, shown.fonts.body, *e->changed ? p->warn : p->quiet,
+        vd_marked(d->hDC, p, &d->rcItem, words, shown.fonts.body, *e->changed ? p->warn : p->quiet,
                   VD(20, dpi), 1);
     }
 }
@@ -611,7 +611,7 @@ static bool controls(void) {
               control(L"BUTTON", "Keep history", button, ID_KEEP) &&
               control(L"BUTTON", "Delete history", button, ID_FORGET) &&
               control(L"STATIC", "No agent changes", words | SS_CENTER, ID_EMPTY) &&
-              control(L"STATIC", "Changes you approve from an agent show up here for 30 days,\nand you can undo them.",
+              control(L"STATIC", "The last 20 changes you approve from an agent show up here\nfor up to 30 days, and you can undo them.",
                       words | SS_CENTER, ID_ABOUT);
     int lists[] = {ID_ENTRIES, ID_CHANGES};
     for (int i = 0; ok && i < 2; i++) {

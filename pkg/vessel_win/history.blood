@@ -74,7 +74,7 @@ pub fn with_changes(request: str, changes: [vessel.ChangeView]) -> str {
     for c in changes {
         sides.push(Side { path: c.path.clone(), kind: c.kind.clone(), old: c.old.clone(), new: c.new.clone() })
     }
-    "${request[0..request.len() - 1]},\"diff\":${std.json.encode(move sides)}}"
+    "${request[0..request.len() - 1]},\"diff\":${std.json.encode(sides)}}"
 }
 
 /// The entry to show: the one picked if it is still there, else the newest.
