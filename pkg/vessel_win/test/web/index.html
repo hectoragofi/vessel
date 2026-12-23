@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vessel host test</title>
+<style>
+  body { font: 14px "Segoe UI", sans-serif; margin: 0; padding: 0; }
+  a, button { position: absolute; top: 10px; height: 28px; line-height: 28px; font: inherit; }
+  #ext { left: 10px; } #blank { left: 130px; } #scheme { left: 260px; }
+  button { top: 44px; height: 30px; }
+  #plain { left: 10px; } #hostile { left: 130px; } #early { left: 250px; } #reload { left: 370px; }
+  #reply { position: absolute; top: 84px; left: 10px; right: 10px; font-weight: bold; }
+  #log { position: absolute; top: 108px; left: 10px; right: 10px; margin: 0; white-space: pre-wrap;
+         font: 12px Consolas, monospace; }
+  iframe { position: absolute; left: -2000px; width: 100px; height: 100px; }
+</style>
+</head>
+<body>
+<a id="ext" href="https://example.com/vessel-link">external link</a>
+<a id="blank" href="https://example.com/vessel-blank" target="_blank">new window link</a>
+<a id="scheme" href="vessel-nothing:x">custom scheme link</a>
+<button id="plain">approve plain</button>
+<button id="hostile">approve hostile</button>
+<button id="early">approve early</button>
+<button id="reload">reload</button>
+<div id="reply">no reply yet</div>
+<pre id="log"></pre>
+<script src="app.js"></script>
+</body>
+</html>

@@ -33,6 +33,9 @@ Update this section only with results that were actually run.
   test app with an automatic yes or no. Real crash test: 60 kills, and every file was whole after recovery.
   Rerun by the manager. No kill happened to land after a change was finished, so only the simulated tests cover that.
 
+- 23 Dec 2026, Windows host: 2243 checks without a window and 111 with hidden windows pass, rerun by the manager.
+  Windows Sandbox doesn't start on this PC, so nobody has seen it on a real screen yet.
+
 Open: the approval window isn't connected yet. Reads by an agent aren't limited in number, so they can grow the
 audit log without end.
 
@@ -173,6 +176,11 @@ Known limit: Blood is pre-alpha and its ownership checker has known gaps. Vessel
 agent can call. It is not a sandbox for hostile native code. Say this in the README.
 
 More known limits, also for the README:
+
+- Another program of the same Windows user can probably click Approve by sending input to the window. An agent
+  that also has shell access is such a program. Vessel protects what goes through the app, not the whole PC.
+- `fetch`, images and scripts in the page can reach other sites unless the app sets a Content-Security-Policy.
+  `vessel new` must create one.
 
 - Another program can still change a file in the moment between its own last check and its replacement. Vessel
   keeps this moment as short as Blood's file API allows, but can't remove it.
