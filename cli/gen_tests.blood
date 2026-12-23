@@ -91,3 +91,21 @@ test "the namespace comes from the package name" {
     assert namespace_of("notes") == "notes.vessel_gen"
     assert namespace_of("my-notes") == "my_notes.vessel_gen"
 }
+
+test "commands are found in builds that list only what the derives write" {
+    let json: str = r#"{"sigs":[
+        {"kind":"impl","name":"notes.save.spec","file":"n/n.blood","sig":"impl notes.save.spec"},
+        {"kind":"impl","name":"notes.save.call","file":"n/n.blood","sig":"impl notes.save.call"},
+        {"kind":"impl","name":"notes.half.spec","file":"n/n.blood","sig":"impl notes.half.spec"},
+        {"kind":"fn","name":"notes.own.spec","file":"n/n.blood","sig":"impl notes.own.spec"},
+        {"kind":"fn","name":"notes.own.call","file":"n/n.blood","sig":"impl notes.own.call"},
+        {"kind":"impl","name":"notes.t.spec","file":"n/n_tests.blood","sig":"impl notes.t.spec"},
+        {"kind":"impl","name":"notes.t.call","file":"n/n_tests.blood","sig":"impl notes.t.call"}]}"#
+    let names = commands_in_map(json)?
+    assert names.len() == 1 && names[0] == "notes.save"
+}
+
+test "a command is noticed in the source itself" {
+    assert mentions_command("x\n  @derive(vessel.Command)\npub fn a() {}") && mentions_command("@derive(vessel.Danger)")
+    assert !mentions_command("// @derive(vessel.Command)\n@derive(std.Json)\n")
+}

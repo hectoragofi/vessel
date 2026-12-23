@@ -109,6 +109,10 @@ priv fn generate(o: Options, ns: str, app: str) -> (str, str, Vec<str>)
     write(out_path, render_stub(ns, app))?
     let map: str = blood(o.dir, ["--json", "map", ".", "--sig", "--all", "--limit", "1000000"])?
     let names: Vec<str> = commands_in_map(first_json(map))?
+    // Never write "no commands" for a package that has some: the app would start and do nothing.
+    if names.is_empty() && has_commands(o.dir)? {
+        fail Problem { message: "this Blood build doesn't list the commands in ${o.dir}; see docs/TOOLCHAIN.md for one that does" }
+    }
     let bad: Vec<str> = name_problems(names.view_of())
     if !bad.is_empty() { fail Problem { message: std.text.join(bad, "\n") } }
 
@@ -159,6 +163,22 @@ priv fn ffi_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
         }
     }
     out
+}
+
+/// Whether any source file of the package, other than tests, has a command.
+priv fn has_commands(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't list $dir" },
+    }
+    for e in entries {
+        let path: str = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            if e.name != ".blood" && has_commands(path)? { return true }
+        } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && mentions_command(read(path)?) {
+            return true
+        }
+    }
+    false
 }
 
 /// `vessel gen`, also a step of `build` and `dev`.

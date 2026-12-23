@@ -1,28 +1,35 @@
 # Vessel
 
 Vessel is a desktop app framework for [Blood](https://github.com/anomalyco/blood). The page is a web
-page (React), the backend is Blood, and every backend command is also a tool an AI agent can use. An
-agent reads freely, but its changes are tried out first, and you approve them in a window of the
-app's own.
+page (React), the backend is Blood, and every app is also an MCP server: each backend command is a
+tool an AI agent can use. An agent reads freely, but its changes are tried out first, and you approve
+them in a window of the app's own.
 
-![The approval window: claude wants to change 1 note and create 1 note](docs/images/approval.png)
+![The notes app, with its approval window: claude wants to change 1 note](docs/images/real-window.png)
 
 It is Windows only and early. Blood itself is pre-alpha. Read [Known limits](#known-limits) before
 relying on it.
 
-## Quick start
+## Set it up with your AI agent
 
-You need:
+Paste this into Claude Code, Codex or another agent that can run commands on your Windows PC:
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.19 for Windows. Its releases had no Windows download when this was
-  written, so [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) says where this build came from
-- [LLVM](https://github.com/llvm/llvm-project/releases)
-- Build Tools for Visual Studio with C++, and the Windows SDK
-- [Node.js](https://nodejs.org) and [pnpm](https://pnpm.io/installation)
-- The [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which Windows 11
-  usually has
+```text
+Set up Vessel on this Windows PC and make my first app with it.
 
-In PowerShell, in this folder:
+Read https://raw.githubusercontent.com/hectoragofi/vessel/main/docs/SETUP.md and follow it step by step.
+Before you install anything, tell me what is missing and ask me. Don't approve your own changes in the
+app: that's my job. When it works, open the app, connect yourself to it, and show me how approving and
+undoing a change works.
+```
+
+It checks what you have, asks before installing the rest, and ends with a small to-do app that the agent
+can use through MCP. [docs/SETUP.md](docs/SETUP.md) is what it follows.
+
+## Set it up yourself
+
+Steps 1 to 3 of [docs/SETUP.md](docs/SETUP.md) list the tools and how to get them, Blood for Windows
+included. Then, in PowerShell, in this folder:
 
 ```powershell
 blood pkg fetch                            # once: Blood's test package, from GitHub
@@ -36,7 +43,7 @@ cd my-list
 & $vessel build                            # dist\my-list.exe and dist\web
 ```
 
-If `blood` isn't on your PATH, use its full path for the first line. The first install of the page's
+If `blood` isn't on your PATH, use its full path for the first two lines. The first install of the page's
 packages needs the network.
 
 ![The page of the notes app, in its browser preview](docs/images/notes.png)
@@ -141,8 +148,7 @@ Not there, or not tested:
 
 - Windows only. There is no installer, signing or update mechanism, and the running-as-a-link
   (WebAssembly) version isn't built.
-- Tests use windows that are never shown. The window and the approval dialog haven't been checked by
-  eye on a real screen.
+- The app has run on a real screen only on a clean Windows Server 2025 test machine so far.
 
 ## Updating an app
 
