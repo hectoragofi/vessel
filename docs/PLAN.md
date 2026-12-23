@@ -68,12 +68,33 @@ in for a function being derived, but it is always empty for service operations (
 
 ```blood
 @derive(vessel.Command)
-pub fn save(path: str, body: str) -> NoteInfo needs { std.sys.Fs } fails { std.sys.IoError } { ... }
+pub fn save(path: str, body: str, base_hash: Option<str>) -> NoteInfo
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } { ... }
 ```
 
-This is the intended shape, not proven yet. The derive should produce the command's name, risk, services,
-JSON argument decoding, result encoding and JSON schema. If a derive can't do part of this, the
-fallback is a build step that reads `blood map --sig`.
+The derive generates `save_spec()` (name, risk, services, JSON schemas, TypeScript line) and `save_call(json)`
+(strict decoding, the call, the encoded reply). Proven in an experiment on 23 Dec 2026.
+
+**Commands never touch `std.*` services.** A function that declares `needs { std.sys.Fs }` can provide the real
+disk inside its own body and escape a read-only or in-memory layer. The manager reproduced this. Two
+locks, both checked by the compiler and both required:
+
+1. Commands use only Vessel's services. The derive refuses every other name in `needs`.
+2. Commands live in their own package with `caps: []` and no FFI. The app's `main` lives in another package.
+
+`vessel check` fails if either lock is missing.
+
+| Service | Operations |
+|---|---|
+| `vessel.ReadFiles` | read, list, exists, info, hash |
+| `vessel.WriteFiles` | write, remove, rename, make_dir |
+
+Network and process services come later and count as `write` that can't be rehearsed.
+
+Limits of the derive in Blood 0.0.19: list services one by one, because bundles don't compile. Failures must be
+structs. Nested types need `@derive(std.Json)` without renames. Integers beyond 2^53-1 are refused, so send
+large ids as text. Commands can't be collected automatically: `vessel gen` writes the dispatch `match`, the
+spec list and the TypeScript map from `blood --json map --sig`, and fails if a command is missing.
 
 ## Callers and risk
 
@@ -85,8 +106,8 @@ fallback is a build step that reads `blood map --sig`.
 | `write` | runs | rehearsed, then needs approval |
 | `danger` | needs approval | rehearsed where possible, always needs approval |
 
-- A command with no declared risk counts as `write`.
-- A command that says `read` but tries to write fails with `denied`. A label is not trusted by itself.
+- Risk comes from `needs`. Only `vessel.ReadFiles` or nothing means `read`. Anything else means `write`.
+- `@derive(vessel.Danger)` raises a command to `danger`. Nothing can lower a risk.
 - A command that needs network, processes or FFI can't be rehearsed. The approval then shows the exact
   arguments and says plainly that there is no preview.
 
@@ -97,7 +118,7 @@ fallback is a build step that reads `blood map --sig`.
 
 ## Rehearsal
 
-1. Run the command on `OverlayFs`: reads fall through to the real disk, writes stay in memory.
+1. Run the command on overlay layers for `ReadFiles` and `WriteFiles`: reads fall through, writes stay in memory.
 2. Record each change: path, kind (create, edit, delete, rename), old content hash, old and new bytes.
 3. Create an approval holding the command, the arguments and the recorded changes. It works once and
    expires after 10 minutes.
