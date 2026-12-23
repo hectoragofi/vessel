@@ -25,7 +25,7 @@ Package {
             include_dirs: ["host", "host/webview2"]
             c_flags: ["-std=c17", "-D_CRT_SECURE_NO_WARNINGS", "-DUNICODE", "-D_UNICODE"]
             lib_dirs: ["host/webview2"]
-            libs: ["WebView2LoaderStatic", "user32", "gdi32", "ole32", "shell32", "advapi32", "shlwapi", "version"]
+            libs: ["libvcruntime", "WebView2LoaderStatic", "user32", "gdi32", "ole32", "shell32", "advapi32", "shlwapi", "version"]
         }
     }
 }

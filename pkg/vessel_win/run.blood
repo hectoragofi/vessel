@@ -160,6 +160,15 @@ pub fn run(o: Options) -> u8
         tell(title, o.problem)
         return 2
     }
+    let url: str = ""
+    if dev_url() is .Some(address) {
+        if address.is_empty() {
+            tell(title, "This is a development build. Start it with `vessel dev`.")
+            return 2
+        }
+        url = address.clone()
+        title.push(" (development)")
+    }
     if overlaps(o.data, o.state) {
         tell(title, "The data folder and the state folder must be separate.")
         return 2
@@ -191,14 +200,15 @@ pub fn run(o: Options) -> u8
         }
     }
     try {
-        open(Window {
+        let window = Window {
             title: title.clone(),
             width: WIDTH,
             height: HEIGHT,
             web_dir: o.web.clone(),
             data_dir: "${o.state}/webview",
-            devtools: false,
-        })?
+            devtools: !url.is_empty(),
+        }
+        open_at(window, url)?
     } catch {
         WindowError { code } => {
             tell(title, explain(code))

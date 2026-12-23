@@ -51,6 +51,8 @@ typedef enum { VP_ALLOW, VP_EXTERNAL, VP_BLOCK } vp_decision;
 /* Top-level navigation or new window. EXTERNAL = open in the default browser. */
 vp_decision vp_navigate(const char *app_origin, const char *url, bool user_initiated);
 bool vp_frame_allowed(const char *app_origin, const char *url);
+/* The only address a development build may load: http on this PC, with the port written out. */
+bool vp_dev_url(const char *url);
 
 /* ---- text.c: UTF-8 and the approval text ---- */
 bool vt_utf8_valid(const uint8_t *s, size_t len);

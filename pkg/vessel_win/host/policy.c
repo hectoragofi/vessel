@@ -90,6 +90,20 @@ vp_decision vp_navigate(const char *app_origin, const char *url, bool user_initi
     return VP_BLOCK;
 }
 
+bool vp_dev_url(const char *url) {
+    static const char *const hosts[] = {"http://127.0.0.1:", "http://localhost:", "http://[::1]:"};
+    if (!url || !clean(url)) return false;
+    for (int i = 0; i < 3; i++) {
+        size_t n = strlen(hosts[i]);
+        if (strncmp(url, hosts[i], n)) continue;
+        const char *p = url + n;
+        long port = 0;
+        for (; *p >= '0' && *p <= '9' && port <= 65535; p++) port = port * 10 + (*p - '0');
+        return port > 0 && port <= 65535 && (*p == 0 || *p == '/');
+    }
+    return false;
+}
+
 bool vp_frame_allowed(const char *app_origin, const char *url) {
     return url && (!strcmp(url, "about:blank") || !strcmp(url, "about:srcdoc") ||
                    vp_is_origin(url, app_origin));

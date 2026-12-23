@@ -1,0 +1,2 @@
+// The parts of this app. `vessel/` is Vessel itself; `commands/` and `app/` are yours.
+Workspace { members: ["vessel/pkg/vessel", "vessel/pkg/vessel_mcp", "vessel/pkg/vessel_win", "commands", "app"] }

@@ -41,9 +41,14 @@ Update this section only with results that were actually run.
   All other suites pass too (core 78, MCP 12, host 2276 and 198). Rerun by the manager. notes.exe is 1.4 MB and uses
   18 MB of memory, about 350 MB with WebView2. The page loads in about half a second.
 
+- 23 Dec 2026, `vessel new`, `dev`, `build` and `doctor`: `cli/tests/app.mjs` passes 23 checks, twice in a row, in a
+  folder with spaces and an accent. All other suites pass too. Rerun by the manager. A new app takes under a second
+  to make and about 23 s to build the first time. A Blood change under `vessel dev` takes about 20 s, a page change
+  well under a second.
+
 Open: nobody has seen it on a real screen. Reads by an agent aren't limited in number, so they can grow the audit log
-without end. The owner can only undo the newest agent change from the menu; there is no history list yet. No
-`vessel new`, `dev` or `build` yet, and no README.
+without end. The owner can only undo the newest agent change from the menu; there is no history list yet.
+No clean PC was tried.
 
 Rules added while joining the parts:
 
@@ -53,7 +58,11 @@ Rules added while joining the parts:
   them. Another host must do the same or use `vessel.visible`.
 - `notes.delete` needs `base_hash`. The hash from `notes.read` is of the text it returned.
 - A new C file goes in both `pkg/vessel_win/package.blood` and `build.ps1`.
-- notes.exe needs the Visual C++ runtime (`VCRUNTIME140.dll`).
+- Only a build made with `VESSEL_DEV` may load a page from an address or open the developer tools. The address comes
+  from `VESSEL_DEV_URL`, must be http on this PC with a port, and the build needs `--data` and `--state`. A released
+  program must not even contain the name of that variable.
+- Each app carries its own copy of Vessel in `vessel/` and is updated by hand. See the README.
+- Built programs link the Visual C++ runtime in, so they need no `VCRUNTIME140.dll`.
 
 ## Layout
 
@@ -63,7 +72,8 @@ Rules added while joining the parts:
 | `pkg/vessel_mcp/` | Agent access: the endpoint in the app and the `--mcp` bridge | Pure Blood. No FFI. Never approves anything |
 | `pkg/vessel_win/` | Windows host: window, WebView2, approval dialog | The only place with C. No policy decisions here |
 | `js/` | `@vessel/api`: typed `invoke`, events, transports | TypeScript, no runtime dependencies |
-| `cli/` | `vessel new`, `dev`, `build`, `share`, `check`, `permissions` | Blood |
+| `cli/` | `vessel new`, `dev`, `build`, `doctor` and `gen` | Blood |
+| `template/` | What `vessel new` copies | Blood, React and TypeScript |
 | `examples/notes/` | Notes app: React and Blood | Uses only public APIs |
 | `skills/vessel/` | Guide for coding agents | Every example in it must compile |
 

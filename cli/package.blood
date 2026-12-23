@@ -3,6 +3,6 @@ Package {
     name: "vessel_cli"
     src: "."
     entry: "vessel_cli.main"
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Env, .Fs, .Process, .Stdio, .Net, .Clock]
     deps: []
 }

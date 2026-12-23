@@ -1,0 +1,384 @@
+// `vessel dev`: the page from Vite inside the real window, rebuilt when the Blood code changes.
+//
+// The development build is made from a copy of the sources in `.vessel/dev/`, with VESSEL_DEV added
+// to the host's C flags. The app's own files are never changed for it, so `vessel build` can't pick
+// it up by mistake.
+namespace vessel_cli
+
+/// How often the sources are looked at.
+priv const POLL_NS: u64 = 300_000_000
+priv const TICK_NS: u64 = 20_000_000
+
+/// The folder of the workspace member that holds the Windows host, or "".
+priv fn host_member(app: App, members: [str]) -> str needs { std.sys.Fs } {
+    for m in members {
+        let read = try text_of(std.path.join(app.root, "$m/package.blood"))
+        if read is .Ok(text) {
+            if value_of(text, "name") == "vessel_win" { return m.clone() }
+        }
+    }
+    ""
+}
+
+priv fn newer(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let source = try std.sys.Fs.stat(from)
+    let copy = try std.sys.Fs.stat(to)
+    match source {
+        .Ok(s) => match copy {
+            .Ok(c) => s.len != c.len || s.modified.ns > c.modified.ns,
+            .Err(_) => true,
+        },
+        .Err(_) => true,
+    }
+}
+
+/// Makes `staging` a copy of the workspace, built for development.
+priv fn stage(app: App, staging: str) needs { std.sys.Fs } fails { Problem } {
+    let members: Vec<str> = members_of(app.root)?
+    let host: str = host_member(app, members.view_of())
+    if host.is_empty() { fail Problem { message: "workspace.blood lists no vessel_win package" } }
+    for m in members {
+        let from: str = std.path.join(app.root, m)
+        let to: str = std.path.join(staging, m)
+        let sources: Vec<str> = []
+        for f in files_under(from)? {
+            if f.ends_with("_tests.blood") { continue }
+            sources.push(f.clone())
+            let source: str = std.path.join(from, f)
+            let copy: str = std.path.join(to, f)
+            if m == host && f == "package.blood" {
+                let text: str = text_of(source)?
+                if !text.contains("c_flags: [") {
+                    fail Problem { message: "$source has no `c_flags: [`, so a development build can't be made" }
+                }
+                let marked: str = text.replace("c_flags: [", "c_flags: [\"-DVESSEL_DEV\", ")
+                if ((try text_of(copy)).ok() ?? "") != marked {
+                    make_folder(to)?
+                    put_text(copy, marked)?
+                }
+            } else if newer(source, copy) {
+                copy_to(source, copy)?
+            }
+        }
+        // What was deleted or renamed must not stay in the copy.
+        for f in files_under(to)? {
+            if f.ends_with(".blood") && !sources.contains(f) {
+                try { std.sys.Fs.remove(std.path.join(to, f))? } catch {
+                    std.sys.IoError { .. } => fail Problem { message: "can't remove an old file in $to" },
+                }
+            }
+        }
+    }
+    for f in ["workspace.blood", "package.lock"] {
+        let source: str = std.path.join(app.root, f)
+        let copy: str = std.path.join(staging, f)
+        if (std.sys.Fs.exists(source) ?? false) && newer(source, copy) { copy_to(source, copy)? }
+    }
+}
+
+/// Every source file that matters, with its size and time: it changes when one is saved.
+priv fn snapshot(app: App) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let listed = try members_of(app.root)
+    if listed is .Ok(members) {
+        let files: Vec<str> = ["workspace.blood"]
+        for m in members {
+            let found = try files_under(std.path.join(app.root, m))
+            if found is .Ok(names) {
+                for f in names {
+                    let code: bool = f.ends_with(".blood") && !f.ends_with("_tests.blood")
+                        && !f.ends_with(BLOOD_FILE)
+                    if code || f.starts_with("host/") { files.push("$m/$f") }
+                }
+            }
+        }
+        for f in files {
+            let stat = try std.sys.Fs.stat(std.path.join(app.root, f))
+            if stat is .Ok(s) { out.push("$f ${s.len} ${s.modified.ns}\n") }
+        }
+    }
+    out
+}
+
+/// Generates, stages and builds the development program into `next`.
+priv fn prepare(app: App, staging: str, next: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let made = try {
+        let _ = gen_app(app)?
+        stage(app, staging)?
+    }
+    if made is .Err(problem) {
+        std.sys.Stdio.eprintln(problem.message)
+        return false
+    }
+    // The same folder in the copy as in the app, so the compiler's paths read the same.
+    let inside: str = if app.dir.len() > app.root.len() { app.dir[app.root.len() + 1..app.dir.len()].clone() } else { "." }
+    blood_build(app.entry, std.path.join(staging, inside), next, [])
+}
+
+/// A port on this PC that nothing listens on now.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { Problem } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let got = try std.sys.Net.local_port(fd)
+        std.sys.Net.close_quiet(move fd)
+        match got {
+            .Ok(port) => port,
+            .Err(e) => fail e.clone(),
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't find a free port on this PC" },
+    }
+}
+
+priv fn listening(port: u16) -> bool needs { std.sys.Net } {
+    let tried = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+    match tried {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Starts a program that keeps running. Ending or dropping it ends everything it started too.
+priv fn start(words: [str], cwd: str, extra: Option<(str, str)>) -> std.sys.ReadPipeChild
+    needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { argv.push(bytes_of(w)) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.cwd = cwd.clone()
+    if extra is .Some(pair) {
+        let (key, value) = pair.clone()
+        let env = try std.sys.Env.snapshot().set(key, value)
+        match env {
+            .Ok(map) => cmd.env = .Some(map.clone()),
+            .Err(_) => fail Problem { message: "can't set $key for the app" },
+        }
+    }
+    try {
+        std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't start ${words[0]}" },
+    }
+}
+
+/// Passes on what `child` has printed, and answers whether it is still running.
+priv fn relay(mut child: std.sys.ReadPipeChild, wait_ns: u64) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let ended: bool = false
+    let read = try child.read_within(mut got, wait_ns)
+    if read is .Ok(n) { ended = n == 0 }
+    if got.len() > 0 {
+        std.sys.Stdio.write_out(got.view_of()) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't pass on what a program printed"),
+        }
+    }
+    let pid: u32 = child.pid()
+    // A child of its own can hold the pipe open after it has gone, so ask about the process too.
+    let gone = try std.sys.Process.kill(pid.to_u64(), 0)
+    if ended { std.sys.Clock.sleep(std.time.millis(20)) }
+    gone.is_ok() && !ended
+}
+
+/// Ends a program and what it started.
+priv fn end(move child: std.sys.ReadPipeChild) needs { std.sys.Process } {
+    child.abort()
+}
+
+/// Puts the new build in place of the old program, which may take a moment to let go of it.
+priv fn swap(next: str, exe: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100u64 {
+        // A rename onto the old program fails while it is still shutting down.
+        let moved = try std.sys.Fs.rename(next, exe)
+        if moved.is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv struct Dev {
+    priv exe: str
+    priv next: str
+    priv staging: str
+    priv data: str
+    priv state: str
+    priv url: str
+}
+
+priv fn start_app(dev: Dev) -> Option<std.sys.ReadPipeChild>
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let words: Vec<str> = [dev.exe.clone(), "--data", dev.data.clone(), "--state", dev.state.clone()]
+    let started = try start(words.view_of(), dev.staging, .Some(("VESSEL_DEV_URL", dev.url.clone())))
+    match started {
+        .Ok(child) => {
+            say("app started (pid ${child.pid()})")
+            .Some(move child)
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln(problem.message)
+            .None
+        }
+    }
+}
+
+/// Whether Ctrl+C was pressed. It reaches Vite too, which can be gone before the signal is seen
+/// here, so this waits a moment for it.
+priv fn interrupted(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    for _ in 0..25u64 {
+        let signal = try std.sys.Signals.try_recv(signals)
+        if signal is .Ok(found) {
+            if found.is_some() { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Runs until Ctrl+C, or until the window is closed. Everything started here ends with it.
+priv fn session(app: App, dev: Dev, mut web: std.sys.ReadPipeChild, signals: std.sys.SignalWatcher, first: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals }
+    fails { Problem } {
+    let seen: str = snapshot(app)
+    let running: Option<std.sys.ReadPipeChild> = if first && swap(dev.next, dev.exe) { start_app(dev) } else { .None }
+    if !first {
+        say("\nThe app isn't running yet. Fix the error above and save; Ctrl+C stops.")
+    }
+    let looked: u64 = std.sys.Clock.now()
+    let stopped: str = ""
+    while true {
+        let signal = try std.sys.Signals.try_recv(signals)
+        if signal is .Ok(found) {
+            if found.is_some() { break }
+        }
+        if !relay(mut web, TICK_NS) {
+            if !interrupted(signals) { stopped = "Vite stopped; its message is above" }
+            break
+        }
+        let closed: bool = false
+        match move running {
+            .Some(child) => {
+                if relay(mut child, TICK_NS) {
+                    running = .Some(move child)
+                } else {
+                    let status = try child.close()
+                    let fine: bool = match status {
+                        .Ok(s) => s is .Code { code: 0 },
+                        .Err(_) => false,
+                    }
+                    if fine {
+                        closed = true
+                    } else {
+                        say("\nThe app stopped with an error. Save a source file to start it again; Ctrl+C stops.")
+                    }
+                    running = .None
+                }
+            }
+            .None => running = .None,
+        }
+        if closed {
+            say("the window was closed")
+            break
+        }
+        if std.sys.Clock.now() - looked < POLL_NS { continue }
+        looked = std.sys.Clock.now()
+        let now: str = snapshot(app)
+        if now == seen { continue }
+        // Editors save in steps: wait until it holds still.
+        std.sys.Clock.sleep(std.time.millis(200))
+        let settled: str = snapshot(app)
+        if settled != now { continue }
+        seen = settled
+        say("\nsources changed, rebuilding...")
+        if prepare(app, dev.staging, dev.next) {
+            match move running {
+                .Some(child) => end(move child),
+                .None => {}
+            }
+            running = if swap(dev.next, dev.exe) {
+                start_app(dev)
+            } else {
+                std.sys.Stdio.eprintln("can't replace ${dev.exe}; is another copy running?")
+                .None
+            }
+        } else if running.is_some() {
+            std.sys.Stdio.eprintln("\nThe build failed. The app still runs the last good build; fix the error and save.")
+        } else {
+            std.sys.Stdio.eprintln("\nThe build failed. Fix the error and save; Ctrl+C stops.")
+        }
+    }
+    match move running {
+        .Some(child) => end(move child),
+        .None => {}
+    }
+    if !stopped.is_empty() { fail Problem { message: stopped } }
+}
+
+/// The first build, Vite, and then [[session]].
+priv fn serve(app: App, d: Dev, port: u16, web_dir: str, vite: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Signals }
+    fails { Problem } {
+    let first: bool = prepare(app, d.staging, d.next)
+    let node: str = node_path() ?? "node"
+    let words: Vec<str> = [node, vite.clone(), "--host", "127.0.0.1", "--port", "$port", "--strictPort", "--clearScreen", "false"]
+    let web = start(words.view_of(), web_dir, .None)?
+    let waited: u64 = 0
+    while !listening(port) {
+        if !relay(mut web, 100_000_000) || waited > 600 {
+            end(move web)
+            fail Problem { message: "Vite didn't start; its message is above" }
+        }
+        waited += 1
+    }
+    let ran = try session(app, d, mut web, signals, first)
+    end(move web)
+    if ran is .Err(problem) { fail Problem { message: problem.message.clone() } }
+}
+
+pub fn dev(folder: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Signals }
+    fails { Problem } {
+    require_tools()?
+    let app: App = load_app(folder)?
+    // Apart from the installed app's folders, so a bug in development can't touch real files.
+    let local: str = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if local.is_empty() { fail Problem { message: "LOCALAPPDATA isn't set, so there is nowhere for development data" } }
+    let home: str = std.path.join(local, "Vessel-dev/${app.name}")
+    let out: str = std.path.join(app.dir, ".vessel/dev")
+    let data: str = std.path.join(home, "data")
+    let state: str = std.path.join(home, "state")
+    make_folder(out)?
+    make_folder(data)?
+    install_web(app)?
+    let web_dir: str = std.path.join(app.dir, "web")
+    let vite: str = std.path.join(web_dir, "node_modules/vite/bin/vite.js")
+    if !(std.sys.Fs.exists(vite) ?? false) { fail Problem { message: "web/ doesn't depend on vite" } }
+
+    let port: u16 = free_port()?
+    // Watched from here on, so Ctrl+C during the first build stops cleanly too.
+    let signals = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't watch for Ctrl+C" },
+    }
+    let d: Dev = Dev {
+        exe: std.path.join(out, "${app.name}.exe"),
+        next: std.path.join(out, "next.exe"),
+        staging: std.path.join(out, "ws"),
+        data,
+        state,
+        url: "http://127.0.0.1:$port/",
+    }
+    say("development data: ${d.data}")
+    say("agents: ${d.exe} --mcp --state ${d.state}\n")
+    let ran = try serve(app, d, port, web_dir, vite, signals)
+    try { signals.close()? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't stop watching for Ctrl+C"),
+    }
+    if ran is .Err(problem) { fail Problem { message: problem.message.clone() } }
+    say("stopped")
+}

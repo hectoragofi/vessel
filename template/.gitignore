@@ -1,0 +1,4 @@
+.blood/
+.vessel/
+node_modules/
+dist/

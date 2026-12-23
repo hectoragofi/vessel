@@ -1,0 +1,162 @@
+// An app's folder, the Vessel folder, and copying between folders.
+namespace vessel_cli
+
+/// An app: `app/`, `commands/` and `web/` in one folder.
+pub struct App {
+    pub dir: str
+    pub name: str
+    /// The folder of the `workspace.blood` the app belongs to.
+    pub root: str
+    /// The app package's `entry:`.
+    pub entry: str
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn text_of(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't read $path" },
+        std.Malformed { .. } => fail Problem { message: "$path is not UTF-8" },
+    }
+}
+
+pub fn put_text(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't write $path" },
+    }
+}
+
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't make the folder $path" },
+    }
+}
+
+/// The last part of a path.
+priv fn leaf(path: str) -> str {
+    let parts: Vec<str> = path.replace("\\", "/").split("/")
+    for i in 0..parts.len() {
+        let part: str = parts[parts.len() - 1 - i].clone()
+        if !part.is_empty() { return part }
+    }
+    ""
+}
+
+// `std.path` knows `/`, which Windows takes too.
+pub fn up(path: str) -> str { (try std.path.parent(path.replace("\\", "/"))).ok() ?? "" }
+
+/// The nearest folder, from `dir` upwards, that holds `file`.
+priv fn above(dir: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let at: str = dir.clone()
+    while !at.is_empty() {
+        if is_there(std.path.join(at, file)) { return .Some(at) }
+        let next: str = up(at)
+        if next == at { break }
+        at = next
+    }
+    .None
+}
+
+/// The value of `key: "..."` in a manifest.
+priv fn value_of(manifest: str, key: str) -> str {
+    let t: Vec<str> = tokens(manifest)
+    for i in 0..t.len() {
+        if t[i] == key && i + 2 < t.len() && t[i + 1] == ":" && t[i + 2].starts_with("\"") {
+            return t[i + 2][1..t[i + 2].len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn load_app(folder: str) -> App needs { std.sys.Fs } fails { Problem } {
+    let dir: str = try { std.sys.Fs.resolve(folder)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "there is no folder $folder" },
+    }
+    for part in ["app/package.blood", "commands/package.blood", "web/package.json"] {
+        if !is_there(std.path.join(dir, part)) {
+            fail Problem { message: "$dir is not a Vessel app: it has no $part\nRun this in an app's folder, or make one with `vessel new <name>`." }
+        }
+    }
+    let .Some(root) = above(dir, "workspace.blood") else {
+        fail Problem { message: "there is no workspace.blood in $dir or above it" }
+    }
+    let entry: str = value_of(text_of(std.path.join(dir, "app/package.blood"))?, "entry")
+    if entry.is_empty() { fail Problem { message: "app/package.blood has no `entry:`" } }
+    let name: str = leaf(dir)
+    App { dir, name, root: root.clone(), entry }
+}
+
+/// The folder of the Vessel sources: above the running `vessel.exe`.
+pub fn vessel_home() -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let me: str = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't find where vessel.exe is" },
+    }
+    let .Some(home) = above(up(me), "template/workspace.blood") else {
+        fail Problem { message: "vessel.exe must stay inside the Vessel folder, such as <vessel>\\bin\\vessel.exe, to make apps" }
+    }
+    home.clone()
+}
+
+/// The folders `workspace.blood` in `root` lists, with `x/*` written out.
+pub fn members_of(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let t: Vec<str> = tokens(text_of(std.path.join(root, "workspace.blood"))?)
+    let out: Vec<str> = []
+    let inside: bool = false
+    for i in 0..t.len() {
+        if t[i] == "members" { inside = true }
+        if inside && t[i] == "]" { break }
+        if !inside || !t[i].starts_with("\"") { continue }
+        let member: str = t[i][1..t[i].len()].clone()
+        if !member.ends_with("/*") {
+            out.push(member)
+            continue
+        }
+        let parent: str = member[0..member.len() - 2].clone()
+        for e in entries(std.path.join(root, parent))? {
+            if e.kind is .Dir && is_there(std.path.join(root, "$parent/${e.name}/package.blood")) {
+                out.push("$parent/${e.name}")
+            }
+        }
+    }
+    out
+}
+
+pub fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't list $dir" },
+    }
+}
+
+/// Folders that never hold sources.
+priv fn is_output(name: str) -> bool {
+    name == ".blood" || name == ".vessel" || name == "build" || name == "dist" || name == "node_modules"
+        || name == "test-output" || name == "target"
+}
+
+/// Every file under `dir`, as paths from it with `/`, leaving out built files.
+pub fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    for e in entries(dir)? {
+        if e.kind is .Dir {
+            if is_output(e.name) { continue }
+            for f in files_under(std.path.join(dir, e.name))? { out.push("${e.name}/$f") }
+        } else {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+pub fn copy_to(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    make_folder(up(to))?
+    try { let _ = std.sys.Fs.copy_file(from, to)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't copy $from to $to" },
+    }
+}
+
+pub fn remove_folder(dir: str) needs { std.sys.Fs } fails { Problem } {
+    if !is_there(dir) { return }
+    try { std.sys.Fs.remove_tree(dir)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't delete $dir; is a program using it?" },
+    }
+}

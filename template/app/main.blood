@@ -1,0 +1,14 @@
+namespace todo_app
+
+pub fn main() -> u8 {
+    let status: u8 = 0
+    provide { std.sys.Host, vessel_win.Native } {
+        // The window's title, the folder in Documents that the commands work in, and the folder
+        // in %LOCALAPPDATA% where Vessel keeps its own files.
+        let app = vessel_win.options("{{title}}", "Vessel {{title}}", "Vessel-{{name}}")
+        provide { vessel.Files([app.data.clone()], true) } {
+            provide { todo_commands.App } { status = vessel_win.run(app) }
+        }
+    }
+    status
+}

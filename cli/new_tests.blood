@@ -1,0 +1,15 @@
+namespace vessel_cli
+
+test "an app's name is plain, so it is safe as a folder, a program and a package" {
+    for good in ["a", "my-list", "app2", "x-1-y", "com", "console"] { assert app_name_problem(good).is_empty() }
+    for bad in ["", "A", "My", "2app", "-a", "a-", "a--b", "a b", "a_b", "a.b", "a/b", "a\\b", "..", "é", "con", "nul", "com1", "lpt9", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert !app_name_problem(bad).is_empty()
+    }
+    assert app_title("my-list") == "My list" && app_title("z") == "Z"
+}
+
+test "only the compiler's messages are shown, not the JSON around them" {
+    let json: str = "warming up\n{\"ok\":false,\"diagnostics\":[\"one\\n --> a.blood:1\",\"two\"],\"defs\":0}\n"
+    assert diagnostics_in(json) == "one\n --> a.blood:1\ntwo"
+    for other in ["", "plain", "{}", "{\"diagnostics\":[]}", "{\"diagnostics\":3}"] { assert diagnostics_in(other).is_empty() }
+}

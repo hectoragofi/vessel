@@ -1,0 +1,114 @@
+// `vessel new <name>`: an app made from `template/`, with its own copy of Vessel.
+namespace vessel_cli
+
+priv const MAX_APP_NAME: u64 = 40
+
+/// Why `name` can't be an app's name, or "". It becomes a folder, a program, a package name and
+/// part of two other folders, so it is kept plain.
+pub fn app_name_problem(name: str) -> str {
+    let plain: bool = !name.is_empty() && name.len() <= MAX_APP_NAME
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let letter: bool = c >= 'a' && c <= 'z'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '-')) { plain = false }
+    }
+    if !plain || name.ends_with("-") || name.contains("--") {
+        return "`$name` can't be an app's name: use up to $MAX_APP_NAME small letters, digits and single hyphens, starting with a letter, such as `my-list`"
+    }
+    let device: bool = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt"))
+        && name.byte(3) >= '0' && name.byte(3) <= '9'
+    if device || name == "con" || name == "prn" || name == "aux" || name == "nul" {
+        return "`$name` is a name Windows keeps for itself; pick another"
+    }
+    ""
+}
+
+/// `my-list` is shown as `My list`.
+pub fn app_title(name: str) -> str {
+    let words: str = name.replace("-", " ")
+    if words.is_empty() { return words }
+    let first: str = words[0..1].clone()
+    let letters: str = "abcdefghijklmnopqrstuvwxyz"
+    let capitals: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..26u64 {
+        if first == letters[i..i + 1] { return "${capitals[i..i + 1]}${words[1..words.len()]}" }
+    }
+    words
+}
+
+priv fn filled(text: str, name: str) -> str {
+    text.replace("{{name}}", name).replace("{{title}}", app_title(name))
+}
+
+/// Nothing is ever overwritten: the folder must be new or empty.
+priv fn check_free(dir: str) needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(dir) ?? true) { return }
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(found) => {
+            if !found.is_empty() {
+                fail Problem { message: "$dir already has files in it; pick another name or an empty folder" }
+            }
+        }
+        .Err(_) => fail Problem { message: "$dir already exists and isn't an empty folder; pick another name" },
+    }
+}
+
+/// The parts of Vessel an app is built from: no tests, so building it needs nothing from the network.
+priv fn copy_vessel(home: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    for package in ["pkg/vessel", "pkg/vessel_mcp", "pkg/vessel_win"] {
+        let from: str = std.path.join(home, package)
+        for f in files_under(from)? {
+            let source: bool = f.ends_with(".blood") && !f.ends_with("_tests.blood")
+                && !f.starts_with("locks/") && !f.starts_with("crash/") && !f.starts_with("tests/")
+            if source || (package == "pkg/vessel_win" && f.starts_with("host/")) {
+                copy_to(std.path.join(from, f), std.path.join(to, "$package/$f"))?
+            }
+        }
+    }
+    // The core's tests use a package that would be fetched. The copy has no tests.
+    let manifest: str = std.path.join(to, "pkg/vessel/package.blood")
+    let kept: str = ""
+    for line in text_of(manifest)?.lines() {
+        if line.trim().starts_with("test_deps") { continue }
+        kept.push(line)
+        kept.push("\n")
+    }
+    put_text(manifest, kept)?
+
+    let js: str = std.path.join(home, "js/src")
+    for f in files_under(js)? { copy_to(std.path.join(js, f), std.path.join(to, "js/src/$f"))? }
+    // Vite and TypeScript read the sources, so it needs no build of its own.
+    put_text(std.path.join(to, "js/package.json"), """
+{
+  "name": "@vessel/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": { ".": "./src/index.ts" }
+}
+""")?
+}
+
+pub fn new_app(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let problem: str = app_name_problem(name)
+    if !problem.is_empty() { fail Problem { message: problem } }
+    let home: str = vessel_home()?
+    let here: str = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't tell which folder this is" },
+    }
+    let dir: str = std.path.join(here, name)
+    check_free(dir)?
+
+    let template: str = std.path.join(home, "template")
+    for f in files_under(template)? {
+        let to: str = std.path.join(dir, f)
+        make_folder(up(to))?
+        put_text(to, filled(text_of(std.path.join(template, f))?, name))?
+    }
+    copy_vessel(home, std.path.join(dir, "vessel"))?
+
+    say("Made $dir\n\nNext:\n  cd $name\n  vessel dev      (run it)\n  vessel build    (make dist\\$name.exe)")
+    for line in missing_tools() { say("\n$line") }
+}

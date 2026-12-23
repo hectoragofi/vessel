@@ -73,6 +73,14 @@ pub fn overlaps(a: str, b: str) -> bool {
     inside(folder(a), folder(b)) || inside(folder(b), folder(a))
 }
 
+/// What a development build lacks. It has no default folders, so it can't touch the real ones.
+pub fn dev_problem(o: Options) -> str {
+    if o.state.is_empty() || (!o.mcp && o.data.is_empty()) {
+        return "a development build needs --data and --state: start it with `vessel dev`"
+    }
+    ""
+}
+
 /// The options of an app: data in `%USERPROFILE%\Documents\<documents>`, state in
 /// `%LOCALAPPDATA%\<local>`, the page in `web` beside the program.
 pub fn options(title: str, documents: str, local: str) -> Options needs { Native, std.sys.Env } {
@@ -80,13 +88,16 @@ pub fn options(title: str, documents: str, local: str) -> Options needs { Native
     let appdata: str = std.sys.Env.var("LOCALAPPDATA") ?? ""
     let here: str = exe_folder()
     let missing: bool = profile.is_empty() || appdata.is_empty() || here.is_empty()
-    parse_args(std.os.args().view_of(), Options {
+    let dev: bool = dev_url().is_some()
+    let out: Options = parse_args(std.os.args().view_of(), Options {
         title: title.clone(),
-        data: "$profile\\Documents\\$documents",
-        state: "$appdata\\$local",
+        data: if dev { "" } else { "$profile\\Documents\\$documents" },
+        state: if dev { "" } else { "$appdata\\$local" },
         web: "$here\\web",
         mcp: false,
         approval_ns: 0,
         problem: if missing { "the profile folders can't be found" } else { "" },
     })
+    if dev && out.problem.is_empty() { out.problem = dev_problem(out) }
+    out
 }

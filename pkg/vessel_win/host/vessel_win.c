@@ -612,11 +612,15 @@ int32_t vessel_win_open(const uint8_t *config, size_t len) {
     g.thread = GetCurrentThreadId();
     g.devtools = f[DEVTOOLS].boolean;
     g.dev = f[DEV_URL].present;
+#ifndef VESSEL_DEV
+    /* A released app shows its own page only. Nothing outside the program can change that. */
+    if (g.dev || g.devtools) goto bad;
+#endif
     if (f[WIDTH].num < 100 || f[WIDTH].num > 10000 || f[HEIGHT].num < 100 || f[HEIGHT].num > 10000 ||
         !f[DATA_DIR].len)
         goto bad;
     if (g.dev) {
-        if (!vp_origin(f[DEV_URL].str, g.origin) ||
+        if (!vp_dev_url(f[DEV_URL].str) || !vp_origin(f[DEV_URL].str, g.origin) ||
             vp_navigate(g.origin, f[DEV_URL].str, false) != VP_ALLOW)
             goto bad;
         g.url = vw_wide(f[DEV_URL].str);
@@ -676,6 +680,24 @@ bad:
     reset();
     errno = err;
     return -1;
+}
+
+int64_t vessel_win_dev_url(uint8_t *out, size_t cap) {
+#ifdef VESSEL_DEV
+    wchar_t url[256];
+    DWORD n = GetEnvironmentVariableW(L"VESSEL_DEV_URL", url, 256);
+    if (!n || n >= 256) return 0;
+    char *utf8 = narrow(url, 1024);
+    size_t len = utf8 ? strlen(utf8) : 0;
+    if (len && len <= cap) memcpy(out, utf8, len);
+    free(utf8);
+    return len <= cap ? (int64_t)len : 0;
+#else
+    (void)out;
+    (void)cap;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 /* ---- the calls ---- */

@@ -1,0 +1,177 @@
+// The programs and files the commands need: finding them, running them, and `vessel doctor`.
+namespace vessel_cli
+
+/// Writes a line to standard output, at once.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// The first of `dirs` that holds the file `name`.
+priv fn first_in(dirs: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        if dir.is_empty() { continue }
+        let path: str = std.path.join(dir.replace("\"", ""), name)
+        if there(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    first_in(env("PATH").split(";").view_of(), name)
+}
+
+/// `BLOOD`, then PATH, then where Blood's installer puts it.
+pub fn blood_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let set: str = env("BLOOD")
+    if !set.is_empty() { return .Some(set) }
+    if on_path("blood.exe") is .Some(found) { return .Some(found.clone()) }
+    let local: Vec<str> = ["${env("LOCALAPPDATA")}\\Programs\\Blood\\bin"]
+    first_in(local.view_of(), "blood.exe")
+}
+
+/// A program of LLVM's: beside `BLOOD_CC`, on PATH, or where LLVM's installer puts it. Blood
+/// itself looks in the same places.
+priv fn llvm_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cc: str = env("BLOOD_CC")
+    if !cc.is_empty() {
+        let beside: Vec<str> = [up(cc)]
+        if first_in(beside.view_of(), name) is .Some(found) { return .Some(found.clone()) }
+    }
+    if on_path(name) is .Some(found) { return .Some(found.clone()) }
+    let usual: Vec<str> = ["${env("ProgramFiles")}\\LLVM\\bin"]
+    first_in(usual.view_of(), name)
+}
+
+pub fn node_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } { on_path("node.exe") }
+
+pub fn pnpm_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if on_path("pnpm.exe") is .Some(found) { return .Some(found.clone()) }
+    on_path("pnpm.cmd")
+}
+
+/// What `program` printed, if it ran and succeeded.
+priv fn output_of(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let ran = try std.sys.Process.run_status(cmd)
+    match ran {
+        .Ok(out) => if out.status is .Code { code: 0 } { .Some(out.stdout.clone()) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn has_msvc() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let kits: str = "${env("ProgramFiles(x86)")}\\Windows Kits\\10\\Lib"
+    let sdk: bool = false
+    let listed = try std.sys.Fs.list(kits)
+    if listed is .Ok(versions) {
+        for v in versions {
+            if there("$kits\\${v.name}\\um\\x64\\kernel32.lib") { sdk = true }
+        }
+    }
+    let vswhere: str = "${env("ProgramFiles(x86)")}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+    if !sdk || !there(vswhere) { return false }
+    let args: Vec<str> = ["-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"]
+    let found: str = output_of(vswhere, args.view_of()) ?? ""
+    !found.trim().is_empty()
+}
+
+priv fn has_webview2() -> bool needs { std.sys.Env, std.sys.Process } {
+    let reg: str = "${env("SystemRoot")}\\System32\\reg.exe"
+    let client: str = "Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    let keys: Vec<str> = ["HKLM\\SOFTWARE\\WOW6432Node\\$client", "HKLM\\SOFTWARE\\$client", "HKCU\\Software\\$client"]
+    for key in keys {
+        let args: Vec<str> = ["query", key.clone(), "/v", "pv"]
+        let said: str = output_of(reg, args.view_of()) ?? ""
+        if said.contains("pv") && !said.contains(" 0.0.0.0") { return true }
+    }
+    false
+}
+
+/// One line for each tool: its name, and where to get it if it isn't here ("" if it is).
+priv fn tools() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<(str, str)> = []
+    out.push(("Blood", if blood_path() is .Some(path) && there(path) { "" } else {
+        "get 0.0.19 from https://github.com/anomalyco/blood and put blood.exe on PATH (or set BLOOD)"
+    }))
+    out.push(("LLVM", if llvm_path("clang.exe").is_some() && llvm_path("llvm-objcopy.exe").is_some() { "" } else {
+        "get it from https://github.com/llvm/llvm-project/releases"
+    }))
+    out.push(("MSVC build tools and Windows SDK", if has_msvc() { "" } else {
+        "get \"Build Tools for Visual Studio\" with C++ from https://visualstudio.microsoft.com/downloads/"
+    }))
+    out.push(("Node.js", if node_path().is_some() { "" } else { "get it from https://nodejs.org" }))
+    out.push(("pnpm", if pnpm_path().is_some() { "" } else { "install it as https://pnpm.io/installation says" }))
+    out.push(("WebView2", if has_webview2() { "" } else {
+        "get the runtime from https://developer.microsoft.com/microsoft-edge/webview2/"
+    }))
+    out
+}
+
+/// What is missing, one line each.
+pub fn missing_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    for (name, fix) in tools() {
+        if !fix.is_empty() { out.push("missing: $name: $fix") }
+    }
+    out
+}
+
+pub fn require_tools() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let missing: Vec<str> = missing_tools()
+    if !missing.is_empty() {
+        fail Problem { message: "${std.text.join(missing, "\n")}\nNothing was done. `vessel doctor` checks again." }
+    }
+}
+
+pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let bad: u8 = 0
+    for (name, fix) in tools() {
+        if fix.is_empty() {
+            say("ok:      $name")
+        } else {
+            say("missing: $name: $fix")
+            bad = 1
+        }
+    }
+    bad
+}
+
+/// Runs a program in `cwd` with its output going to the terminal, and answers whether it succeeded.
+/// A `.cmd` file, which pnpm is, is run by `cmd.exe`; `args` must then be plain words.
+pub fn show_run(program: str, args: [str], cwd: str) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let raw: Option<str> = .None
+    if program.ends_with(".cmd") {
+        let shell: str = "${env("SystemRoot")}\\System32\\cmd.exe"
+        argv.push(bytes_of(shell))
+        raw = .Some("/d /s /c \"\"$program\" ${std.text.join(args.to_vec(), " ")}\"")
+    } else {
+        argv.push(bytes_of(program))
+        for a in args { argv.push(bytes_of(a)) }
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.cwd = cwd.clone()
+    cmd.raw_win_args = move raw
+    let ran = try std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+    })
+    match ran {
+        .Ok(status) => status is .Code { code: 0 },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("can't run $program")
+            false
+        }
+    }
+}
+
+pub fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}

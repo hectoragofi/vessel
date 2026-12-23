@@ -1,0 +1,12 @@
+/// The program: your commands in a Vessel window.
+Package {
+    name: "todo_app"
+    src: "."
+    entry: "todo_app.main"
+    caps: [.Env, .Fs, .Net, .Random, .Clock, .Stdio]
+    deps: [
+        Dep { name: "vessel", caps: [.Fs, .Clock] }
+        Dep { name: "vessel_win", allow_ffi: true, caps: [.Env, .Fs, .Net, .Random, .Clock, .Stdio] }
+        Dep { name: "todo_commands" }
+    ]
+}

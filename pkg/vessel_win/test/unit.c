@@ -94,6 +94,18 @@ static bool parse_list(const char *src, size_t max) {
     return ok;
 }
 
+static void test_dev_url(void) {
+    CHECK(vp_dev_url("http://127.0.0.1:5173/"));
+    CHECK(vp_dev_url("http://localhost:80"));
+    CHECK(vp_dev_url("http://[::1]:65535/a?b"));
+    const char *no[] = {"", "http://127.0.0.1/", "http://localhost", "http://127.0.0.1:0/", "http://127.0.0.1:65536/",
+                        "https://127.0.0.1:5173/", "http://127.0.0.1.evil.test:80/", "http://evil.test:80/",
+                        "http://127.0.0.1:80@evil.test/", "http://127.0.0.1@evil.test:80/", "http://0.0.0.0:80/",
+                        "http://192.168.1.2:80/", "http://127.0.0.1:80x/", "file:///c:/x", "HTTP://127.0.0.1:80/",
+                        "http://127.0.0.1:80\\@evil.test/", " http://127.0.0.1:80/"};
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) CHECK(!vp_dev_url(no[i]));
+}
+
 static void test_json_list(void) {
     CHECK(parse_list("{\"c\":[]}", 8));
     CHECK(parse_list("{\"c\":[ {\"p\":\"a\"} , {\"p\":\"b\"} ]}", 8));
@@ -464,6 +476,7 @@ int main(void) {
     test_long();
     test_json();
     test_json_list();
+    test_dev_url();
     test_changes();
     test_origin();
     test_text();

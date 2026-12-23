@@ -1,0 +1,8 @@
+/// Your commands. `caps: []` and no FFI is one of Vessel's two locks: these can't reach your disk
+/// or the network by themselves. Don't change it.
+Package {
+    name: "todo_commands"
+    src: "."
+    caps: []
+    deps: [Dep { name: "vessel" }]
+}

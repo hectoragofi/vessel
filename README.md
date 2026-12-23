@@ -1,0 +1,152 @@
+# Vessel
+
+Vessel is a desktop app framework for [Blood](https://github.com/anomalyco/blood). The page is a web
+page (React), the backend is Blood, and every backend command is also a tool an AI agent can use. An
+agent reads freely, but its changes are tried out first, and you approve them in a window of the
+app's own.
+
+It is Windows only and early. Blood itself is pre-alpha. Read [Known limits](#known-limits) before
+relying on it.
+
+## Quick start
+
+You need:
+
+- [Blood](https://github.com/anomalyco/blood) 0.0.19 for Windows. Its releases had no Windows download when this was
+  written, so [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) says where this build came from
+- [LLVM](https://github.com/llvm/llvm-project/releases)
+- Build Tools for Visual Studio with C++, and the Windows SDK
+- [Node.js](https://nodejs.org) and [pnpm](https://pnpm.io/installation)
+- The [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which Windows 11
+  usually has
+
+In PowerShell, in this folder:
+
+```powershell
+blood build vessel_cli.main -o bin\vessel.exe
+bin\vessel.exe doctor                      # says what is missing
+$vessel = "$PWD\bin\vessel.exe"
+cd ~\code                                  # any folder outside this one
+& $vessel new my-list
+cd my-list
+& $vessel dev                              # the app, reloading as you edit
+& $vessel build                            # dist\my-list.exe and dist\web
+```
+
+If `blood` isn't on your PATH, use its full path for the first line. The first install of the page's
+packages needs the network.
+
+`examples/notes` is a bigger app: `bin\vessel.exe dev examples\notes`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `vessel new <name>` | A new app in the folder `<name>`, with its own copy of Vessel. Overwrites nothing |
+| `vessel dev [folder]` | Runs the app with hot reload; rebuilds when Blood files change. Ctrl+C stops it |
+| `vessel build [folder]` | `dist/<folder name>.exe` and `dist/web`. Keep them together |
+| `vessel doctor` | Checks the tools. Installs nothing |
+| `vessel gen <commands folder>` | The code joining commands to the page. `dev` and `build` run it |
+
+`vessel dev` keeps its data in `%LOCALAPPDATA%\Vessel-dev\<name>`, apart from the installed app's,
+and builds its program in `.vessel/`. Only that development build can load the page from a server or
+open the developer tools; a released program has no switch for either.
+
+## Commands in an app
+
+```blood
+@derive(vessel.Command)
+pub fn add(text: str) -> Vec<Item>
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } { ... }
+```
+
+The page calls `vessel.invoke("todo.add", { text })`, typed from the Blood code. An agent sees the
+tool `todo-add`. Paths are inside the app's data folder.
+
+A command that only needs `vessel.ReadFiles`, or nothing, is a `read`. Anything else is a `write`.
+`@derive(vessel.Danger)` marks a command that needs approval even from the page.
+
+## Approval
+
+- The page's own calls run directly (except `danger` ones).
+- An agent's write runs first on an overlay: it sees the real files, and its changes stay in memory.
+- A native window shows who is asking and each change. The page and agents can't answer it.
+- After a yes, Vessel applies the recorded changes; it doesn't run the command again. If a file the
+  command read or would change is different by then, nothing is applied.
+- An unanswered request expires after 10 minutes.
+- "Undo last agent change" in the window's title bar menu takes back the newest one.
+
+## Connecting an agent
+
+Start the app. Then give the agent this MCP server:
+
+```json
+{ "mcpServers": { "my-list": { "command": "C:\\full\\path\\to\\dist\\my-list.exe", "args": ["--mcp"] } } }
+```
+
+`my-list.exe --mcp` only passes messages to the running app. If the app isn't running, it says so.
+For an app under `vessel dev`, use the command line that `vessel dev` prints.
+
+## The two locks
+
+A Blood function that may use the real file system could provide it to itself and slip past the
+overlay. Two things prevent this, and both are needed:
+
+1. A command's `needs` may only name Vessel's services, `vessel.ReadFiles` and `vessel.WriteFiles`.
+   The derive refuses any other.
+2. Commands live in their own package with `caps: []` and no FFI. The app's `main` is in another.
+
+The compiler enforces both. `vessel gen`, and so `dev` and `build`, refuses a commands package that
+lacks the second.
+
+## Known limits
+
+Safety:
+
+- Vessel limits what commands an agent can call. **It is not a sandbox for hostile native code**, and
+  Blood is pre-alpha with known gaps in its ownership checker.
+- **An agent that can also run programs on your PC can get around it.** Another program of the same
+  Windows user can edit the files directly, and can probably click Approve by sending input to the
+  window. Vessel protects what goes through the app, not the whole PC.
+- Such a program can also read the app's secret and connect as an agent. It still can't approve
+  through that connection.
+- The page is only kept from other sites by its Content-Security-Policy. `vessel new` creates one.
+- Another program can change a file in the moment between Vessel's last check and its replacement.
+- Hard links aren't detected. File permissions and attributes aren't restored.
+- The hash used to detect changes is Blood's BLAKE3, which is unaudited.
+
+Behaviour:
+
+- Agent reads aren't limited in number, so an agent can grow the audit log without end.
+- Waiting approvals are lost on restart; the agent has to ask again.
+- Undo covers agent changes only, newest first; there is no history list. The last 20 are kept, for
+  at most 30 days. The history holds old file contents and stays on the PC.
+- Changes by other programs don't tell the page.
+- After you close the window the page has half a second to save; a slower save is lost.
+- One copy of an app runs at a time.
+- A request over 4 MiB is refused. An agent connection has limits: 8 at once, 4 waiting calls each.
+
+Building commands (Blood 0.0.19):
+
+- Only file services exist; commands can't use the network or start programs yet.
+- List services one by one. Failures must be structs. Nested types need `@derive(std.Json)` without
+  renames. Integers beyond 2^53-1 are refused, so send large ids as text.
+
+Not there, or not tested:
+
+- Windows only. There is no installer, signing or update mechanism, and the running-as-a-link
+  (WebAssembly) version isn't built.
+- Tests use windows that are never shown. The window and the approval dialog haven't been checked by
+  eye on a real screen.
+
+## Updating an app
+
+An app holds its own copy of Vessel in `vessel/`. To update, get the newer Vessel, rebuild
+`vessel.exe`, run `vessel new update` in an empty temporary folder, replace the app's `vessel/` folder
+with `update/vessel/`, and run `vessel build`.
+
+## Working on Vessel
+
+The plan and rules are in [docs/PLAN.md](docs/PLAN.md), the toolchain in
+[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Tests of `new`, `build` and `dev`:
+`node cli\tests\app.mjs <folder outside the repo> <folder with @modelcontextprotocol/sdk>`.

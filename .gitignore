@@ -7,3 +7,5 @@ test-output/
 *.obj
 *.pdb
 *.wasm
+.vessel/
+bin/

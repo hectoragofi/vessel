@@ -25,8 +25,15 @@ extern "C" {
 #define VESSEL_WIN_UNDO 6
 
 /* config: {"title","width","height","web_dir","dev_url"?,"data_dir","devtools":bool}.
+ * "dev_url" and "devtools": true work only in a development build (compiled with VESSEL_DEV, as
+ * `vessel dev` does); any other build refuses them with EINVAL. A dev_url is http on 127.0.0.1,
+ * localhost or [::1] with its port written out.
  * Returns 0, or -1: EINVAL, ENOENT (web_dir), EBUSY (already open), ENOSYS (no WebView2), EIO. */
 int32_t vessel_win_open(const uint8_t *config, size_t len);
+
+/* The page address `vessel dev` set in VESSEL_DEV_URL. Returns its byte count (0 if unset) in a
+ * development build, and -1 with ENOSYS in any other: a released program never reads it. */
+int64_t vessel_win_dev_url(uint8_t *out, size_t cap);
 
 /* Waits for an event for at most timeout_ms milliseconds; 0 looks at what is there now and a
  * negative value waits for ever. When the time runs out, returns 0 with *kind TIMEOUT.

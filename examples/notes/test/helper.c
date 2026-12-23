@@ -3,6 +3,12 @@
  *
  *   helper watch <app.exe> [args]   runs a VESSEL_TEST_HIDDEN build and kills it and everything
  *                                   it started if anything becomes visible or takes the foreground
+ *   helper watch-tree <name.exe> <program> [args]
+ *                                   the same for a program that builds and starts the app, such as
+ *                                   `vessel dev`, in a hidden console of its own. Any process called
+ *                                   <name.exe> must be a hidden test build. When the program ends,
+ *                                   prints "WATCH left=" and what of its processes is still running
+ *   helper ctrlc <pid>              presses Ctrl+C in that process's console
  *   helper dialogs <pid>            the approval windows: hwnd|visible|enabled|sentence|note|action
  *   helper press <hwnd> approve|deny
  *   helper approve-kill <hwnd> <pid> <history folder> <delay ms>
@@ -70,8 +76,50 @@ static bool is_hidden_build(const wchar_t *path) {
     return found;
 }
 
-static int watch(int argc, wchar_t **argv) {
-    if (!is_hidden_build(argv[0])) {
+/* False if a process of the tree is the app and isn't a hidden test build. */
+static bool only_hidden_builds(const wchar_t *name) {
+    static DWORD seen[512];
+    static int seen_count;
+    for (int i = 0; i < tree_count; i++) {
+        bool known = false;
+        for (int j = 0; j < seen_count; j++) known = known || seen[j] == tree[i];
+        if (known) continue;
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, tree[i]);
+        if (!p) continue;
+        wchar_t path[2048];
+        DWORD n = 2048;
+        bool ok = true;
+        if (QueryFullProcessImageNameW(p, 0, path, &n)) {
+            const wchar_t *leaf = wcsrchr(path, L'\\');
+            ok = !leaf || _wcsicmp(leaf + 1, name) || is_hidden_build(path);
+            if (seen_count < 512) seen[seen_count++] = tree[i];
+        }
+        CloseHandle(p);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* What is still running once the program has ended, after a moment to finish closing. */
+static void report_left(void) {
+    for (int i = 0; i < 500; i++) {
+        read_tree();
+        if (!tree_count) break;
+        Sleep(20);
+    }
+    fprintf(stderr, "WATCH left=%d", tree_count);
+    for (int i = 0; i < tree_count; i++) {
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, tree[i]);
+        wchar_t path[2048];
+        DWORD n = 2048;
+        if (p && QueryFullProcessImageNameW(p, 0, path, &n)) fprintf(stderr, " %ls", path);
+        if (p) CloseHandle(p);
+    }
+    fprintf(stderr, "\n");
+}
+
+static int watch(int argc, wchar_t **argv, const wchar_t *tree_app) {
+    if (!tree_app && !is_hidden_build(argv[0])) {
         fprintf(stderr, "helper: %ls is not a hidden test build\n", argv[0]);
         return 98;
     }
@@ -86,7 +134,8 @@ static int watch(int argc, wchar_t **argv) {
                        .hStdInput = GetStdHandle(STD_INPUT_HANDLE), .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE),
                        .hStdError = GetStdHandle(STD_ERROR_HANDLE)};
     PROCESS_INFORMATION pi;
-    if (!CreateProcessW(argv[0], line, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) return 97;
+    DWORD flags = CREATE_SUSPENDED | (tree_app ? CREATE_NO_WINDOW : 0);
+    if (!CreateProcessW(argv[0], line, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi)) return 97;
     if (!AssignProcessToJobObject(job, pi.hProcess)) {
         TerminateProcess(pi.hProcess, 9);
         return 96;
@@ -102,8 +151,10 @@ static int watch(int argc, wchar_t **argv) {
         EnumWindows(inspect, (LPARAM)&bad);
         if (front) GetWindowThreadProcessId(front, &pid);
         bool stole = front && in_tree(pid), late = GetTickCount64() - start > 600000;
-        if (bad || stole || late) {
-            fprintf(stderr, "WATCHDOG: %s\n", bad ? "visible window" : stole ? "took the foreground" : "timeout");
+        bool shown = tree_app && !only_hidden_builds(tree_app);
+        if (bad || stole || late || shown) {
+            fprintf(stderr, "WATCHDOG: %s\n", bad ? "visible window" : stole ? "took the foreground"
+                    : shown ? "the app is not a hidden test build" : "timeout");
             fflush(stderr);
             TerminateJobObject(job, 9);
             return 99;
@@ -111,6 +162,7 @@ static int watch(int argc, wchar_t **argv) {
     }
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
+    if (tree_app) report_left();
     return (int)code; /* closing the job takes what is left */
 }
 
@@ -242,7 +294,8 @@ static int usage(DWORD root) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc < 3) return 2;
-    if (!wcscmp(argv[1], L"watch")) return watch(argc - 2, argv + 2);
+    if (!wcscmp(argv[1], L"watch")) return watch(argc - 2, argv + 2, NULL);
+    if (!wcscmp(argv[1], L"watch-tree") && argc > 3) return watch(argc - 3, argv + 3, argv[2]);
     DWORD number = (DWORD)wcstoul(argv[2], NULL, 10);
     HWND handle = (HWND)(uintptr_t)wcstoull(argv[2], NULL, 10);
     if (!wcscmp(argv[1], L"dialogs")) {
@@ -265,6 +318,13 @@ int wmain(int argc, wchar_t **argv) {
         if (found_count != 1) return 1;
         bool close = !wcscmp(argv[1], L"close");
         return PostMessageW(found[0], close ? WM_CLOSE : WM_SYSCOMMAND, close ? 0 : 0x10, 0) ? 0 : 1;
+    }
+    if (!wcscmp(argv[1], L"ctrlc")) {
+        /* Only the processes of that console get it: this one ignores it. */
+        FreeConsole();
+        if (!AttachConsole(number)) return 1;
+        SetConsoleCtrlHandler(NULL, TRUE);
+        return GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) ? 0 : 1;
     }
     if (!wcscmp(argv[1], L"usage")) return usage(number);
     return 2;

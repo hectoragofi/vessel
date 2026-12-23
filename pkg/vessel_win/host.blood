@@ -12,6 +12,7 @@ pub extern service Native {
     fn close() = "vessel_win_close";
     fn tell(title: [u8], text: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_tell";
     fn exe_folder(mut out: [u8]) -> i64 fails { std.os.Errno } = "vessel_win_exe_folder";
+    fn dev_url(mut out: [u8]) -> i64 fails { std.os.Errno } = "vessel_win_dev_url";
 }
 
 /// What happened in the window.
@@ -37,7 +38,8 @@ pub struct WindowError {
     pub code: i32
 }
 
-/// The app window. `dev_url` is not offered: a released app only shows its own built page.
+/// The app window. A released app only shows its own built page: `devtools: true` and a
+/// development address work only in a build made by `vessel dev`, and are refused otherwise.
 @derive(std.Json)
 pub struct Window {
     pub title: str
@@ -54,7 +56,16 @@ priv const FIRST_BUFFER: u64 = 65_536
 
 /// Opens the one app window.
 pub fn open(window: Window) needs { Native } fails { WindowError } {
+    open_at(window, "")?
+}
+
+/// [[open]], showing the page at `url` when it isn't empty.
+pub fn open_at(window: Window, url: str) needs { Native } fails { WindowError } {
     let config: str = std.json.encode(window)
+    if !url.is_empty() {
+        let end: str = ",\"dev_url\":${std.json.encode(url.clone())}}"
+        config = "${config[0..config.len() - 1]}$end"
+    }
     try {
         let _ = Native.open(std.bytes.of_str(config).view_of())?
     } catch {
@@ -156,6 +167,14 @@ pub fn tell(title: str, message: str) needs { Native, std.sys.Stdio } {
     } catch {
         std.os.Errno { .. } => std.sys.Stdio.eprintln("$title: $message"),
     }
+}
+
+/// `.None` in a released program. In a development build, the address `vessel dev` set, or "".
+pub fn dev_url() -> Option<str> needs { Native } {
+    let room: Vec<u8> = std.Vec.filled(256, 0)
+    let n: i64 = (try Native.dev_url(mut room.items.slice_mut(0, 256))).ok() ?? -1
+    if n < 0 { return .None }
+    .Some((try std.text.from_utf8_slice(room.view_of()[0..n.to_u64()])).ok() ?? "")
 }
 
 /// The folder of the running program, or "".

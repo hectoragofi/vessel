@@ -1,0 +1,11 @@
+// Run with `blood test commands`.
+namespace todo
+
+test "items are the lines with a box, and ticking changes only that line" {
+    let file: str = "# Shopping\n- [ ] milk\nnot an item\n- [x] bread\n"
+    let items = items_in(file)
+    assert items.len() == 2
+    assert items[0].text == "milk" && !items[0].done
+    assert items[1].number == 2 && items[1].done
+    assert ticked(file, 1, true) == "# Shopping\n- [x] milk\nnot an item\n- [x] bread\n"
+}

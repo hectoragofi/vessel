@@ -1,0 +1,93 @@
+// The commands of the app. The page calls them, and so can an AI agent. They may only use
+// `vessel.ReadFiles` and `vessel.WriteFiles`, on files in the app's own folder.
+//
+// The namespace and the function name make the command's name: `todo.add`.
+namespace todo
+
+/// The list is a plain text file, so you can read it, and see what an agent wants to change.
+priv const FILE: str = "todo.md"
+
+@derive(std.Json)
+pub struct Item {
+    /// Its place in the list, from 1.
+    pub number: u64
+    pub text: str
+    pub done: bool
+}
+
+/// The item on a line such as `- [x] Buy milk`, or nothing for any other line.
+priv fn item_on(line: str, number: u64) -> Option<Item> {
+    if !line.starts_with("- [ ] ") && !line.starts_with("- [x] ") { return .None }
+    .Some(Item { number, text: line[6..line.len()].clone(), done: line.starts_with("- [x] ") })
+}
+
+priv fn items_in(file: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for line in file.lines() {
+        if item_on(line, out.len() + 1) is .Some(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// `file` with item `number` ticked or unticked. Every other line stays as it is.
+priv fn ticked(file: str, number: u64, done: bool) -> str {
+    let out: str = ""
+    let seen: u64 = 0
+    for line in file.lines() {
+        if item_on(line, seen + 1) is .Some(item) {
+            seen += 1
+            if seen == number {
+                let mark: str = if done { "x" } else { " " }
+                out.push("- [$mark] ${item.text}\n")
+                continue
+            }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn saved() -> str needs { vessel.ReadFiles } fails { vessel.FileError } {
+    if !vessel.ReadFiles.exists(FILE)? { return "" }
+    vessel.read_text(FILE)?
+}
+
+/// Everything on the list.
+@derive(vessel.Command)
+pub fn list() -> Vec<Item> needs { vessel.ReadFiles } fails { vessel.FileError } {
+    items_in(saved()?)
+}
+
+/// Puts a new item at the end of the list.
+@derive(vessel.Command)
+pub fn add(text: str) -> Vec<Item>
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    let line: str = text.trim().clone()
+    if line.is_empty() || line.contains("\n") {
+        fail vessel.FileError { code: .BadArgs, message: "write the item on one line" }
+    }
+    let file: str = saved()?
+    if !file.is_empty() && !file.ends_with("\n") { file.push("\n") }
+    file.push("- [ ] $line\n")
+    vessel.write_text(FILE, file)?
+    items_in(file)
+}
+
+/// Ticks or unticks item `number`. `text` is what that item says, so if the list changed since it
+/// was read, this fails instead of ticking a different item.
+@derive(vessel.Command)
+pub fn check(number: u64, text: str, done: bool) -> Vec<Item>
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    let file: str = saved()?
+    let same: bool = false
+    for item in items_in(file) {
+        if item.number == number && item.text == text { same = true }
+    }
+    if !same {
+        fail vessel.FileError { code: .Stale, message: "the list changed since it was read" }
+    }
+    let next: str = ticked(file, number, done)
+    vessel.write_text(FILE, next)?
+    items_in(next)
+}

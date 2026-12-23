@@ -1,8 +1,25 @@
-// `vessel gen <command package> [--ts <file>] [--check]`
+// The `vessel` command: what was asked for, and `vessel gen`.
 namespace vessel_cli
 
 priv const BLOOD_FILE: str = "vessel_gen.blood"
 priv const DUMP_FILE: str = "vessel_gen_dump_tests.blood"
+
+/// The command line was wrong: exit status 2.
+pub struct Usage { pub message: str }
+
+priv const HELP: str = """
+vessel: make and run Vessel apps.
+
+  vessel new <name>       make a new app in the folder <name>
+  vessel dev [folder]     run the app, reloading as you edit; Ctrl+C stops it
+  vessel build [folder]   make dist/<name>.exe and its page
+  vessel doctor           check that the tools Vessel needs are installed
+  vessel gen <commands folder> [--ts <file>] [--check]
+                          write the code that joins commands to the page
+  vessel --help           show this
+
+[folder] is the app's folder; without it, the folder you are in.
+"""
 
 priv struct Options {
     priv dir: str
@@ -10,10 +27,10 @@ priv struct Options {
     priv check: bool
 }
 
-priv const USAGE: str = "usage: vessel gen <command package folder> [--ts <file>] [--check]"
+priv const GEN_USAGE: str = "usage: vessel gen <commands folder> [--ts <file>] [--check]"
 
-priv fn options(args: [str]) -> Options fails { Problem } {
-    if args.len() < 2 || args[0] != "gen" { fail Problem { message: USAGE } }
+priv fn options(args: [str]) -> Options fails { Usage } {
+    if args.len() < 2 { fail Usage { message: GEN_USAGE } }
     let dir: str = args[1].clone()
     let ts: str = ""
     let check: bool = false
@@ -27,7 +44,7 @@ priv fn options(args: [str]) -> Options fails { Problem } {
             ts = args[i + 1].clone()
             continue(i + 2)
         }
-        fail Problem { message: USAGE }
+        fail Usage { message: GEN_USAGE }
     }
     if ts.is_empty() { ts = std.path.join(dir, "commands.ts") }
     Options { dir, ts, check }
@@ -53,16 +70,33 @@ priv fn remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
+/// The compiler's messages in the output of `blood --json`, or "".
+pub fn diagnostics_in(output: str) -> str {
+    let doc = try std.json.Doc.parse(first_json(output))
+    let .Ok(parsed) = doc else { return "" }
+    let .Some(list) = parsed.root().get("diagnostics") else { return "" }
+    let out: Vec<str> = []
+    if list.is_array() {
+        let each = list.elems()
+        while each.next(list) is .Some(e) {
+            if e.as_str() is .Some(text) { out.push(text.clone()) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
 /// Runs `blood` inside `dir` and answers its standard output.
-priv fn blood(dir: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
-    let program: str = std.sys.Env.var("BLOOD") ?? "blood"
+priv fn blood(dir: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let program: str = blood_path() ?? "blood"
     let cmd = std.sys.command(program)
     cmd.cwd = dir.clone()
     for a in args { cmd.args.push(a.clone()) }
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => fail Problem { message: "can't run `$program`; put blood on PATH or set BLOOD" },
+        std.sys.IoError { .. } => fail Problem { message: "can't run `$program`; run `vessel doctor`" },
     }
     if !(out.status is .Code { code: 0 }) {
+        let found: str = diagnostics_in(out.stdout)
+        if !found.is_empty() { fail Problem { message: "the Blood code has errors:\n$found" } }
         fail Problem { message: "`blood ${std.text.join(args.to_vec(), " ")}` failed:\n${out.stdout}${out.stderr}" }
     }
     "${out.stdout}\n${out.stderr}"
@@ -127,8 +161,8 @@ priv fn ffi_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     out
 }
 
-priv fn run(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
-    let o: Options = options(args)?
+/// `vessel gen`, also a step of `build` and `dev`.
+priv fn gen(o: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let manifest: vessel_cli.Manifest = read_manifest(read(std.path.join(o.dir, "package.blood"))?)
     if !manifest.problems.is_empty() { fail Problem { message: std.text.join(manifest.problems, "\n") } }
     let ffi: Vec<str> = ffi_in(o.dir)?
@@ -148,7 +182,8 @@ priv fn run(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
         },
     }
     if !o.check {
-        write(o.ts, ts)?
+        // Left alone when it says the same, so `vessel dev` doesn't reload the page for nothing.
+        if ts != old_ts { write(o.ts, ts)? }
         return "wrote $out_path and ${o.ts} (${names.len()} commands)"
     }
     put_back(out_path, old)
@@ -170,16 +205,50 @@ priv fn run(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
     "up to date (${names.len()} commands)"
 }
 
+/// The one folder a command may be given.
+priv fn folder_of(args: [str]) -> str fails { Usage } {
+    if args.len() > 2 || (args.len() == 2 && args[1].starts_with("-")) {
+        fail Usage { message: "usage: vessel ${args[0]} [app folder]" }
+    }
+    if args.len() == 2 { args[1].clone() } else { "." }
+}
+
+/// Runs one command and answers the exit status.
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Signals }
+    fails { Problem, Usage } {
+    if args.is_empty() { fail Usage { message: "say what to do\n$HELP" } }
+    let verb: str = args[0].clone()
+    match verb {
+        "--help" | "-h" | "help" => say(HELP.trim().clone()),
+        "gen" => say(gen(options(args)?)?),
+        "new" => {
+            if args.len() != 2 || args[1].starts_with("-") { fail Usage { message: "usage: vessel new <name>" } }
+            new_app(args[1].clone())?
+        }
+        "build" => build(folder_of(args)?)?,
+        "dev" => dev(folder_of(args)?)?,
+        "doctor" => {
+            if args.len() != 1 { fail Usage { message: "usage: vessel doctor" } }
+            return doctor()
+        }
+        _ => fail Usage { message: "`vessel $verb` isn't a command; see `vessel --help`" },
+    }
+    0
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.Host } {
         try {
-            let said: str = run(std.os.args().view_of())?
-            std.sys.Stdio.write_out("$said\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(said) }
-            0u8
+            run(std.os.args().view_of())?
         } catch {
             Problem { message } => {
                 std.sys.Stdio.eprintln(message)
                 1u8
+            },
+            Usage { message } => {
+                std.sys.Stdio.eprintln(message)
+                2u8
             },
         }
     }

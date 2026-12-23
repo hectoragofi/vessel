@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "pnpm run api && vite",
-    "api": "pnpm --dir ../../../js install && pnpm --dir ../../../js build",
+    "api": "pnpm --dir ../../../js install --frozen-lockfile && pnpm --dir ../../../js build",
+    "prepare": "pnpm run api",
     "build": "pnpm run api && tsc && vite build",
     "typecheck": "pnpm run api && tsc",
     "test": "pnpm run api && vitest run",

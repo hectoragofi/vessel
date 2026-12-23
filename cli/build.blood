@@ -1,0 +1,82 @@
+// `vessel build`: from the sources to `dist/<name>.exe` and its page.
+namespace vessel_cli
+
+/// Makes the command code and the page's types.
+pub fn gen_app(app: App) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let o: Options = Options {
+        dir: std.path.join(app.dir, "commands"),
+        ts: std.path.join(app.dir, "web/src/commands.gen.ts"),
+        check: false,
+    }
+    gen(o)?
+}
+
+/// Installs the page's packages: what the lockfile says, from pnpm's store when it can.
+pub fn install_web(app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let web: str = std.path.join(app.dir, "web")
+    let pnpm: str = pnpm_path() ?? "pnpm"
+    let args: Vec<str> = ["install", "--prefer-offline"]
+    if std.sys.Fs.exists(std.path.join(web, "pnpm-lock.yaml")) ?? false { args.push("--frozen-lockfile") }
+    if !show_run(pnpm, args.view_of(), web) {
+        fail Problem { message: "`pnpm install` failed in $web; its message is above. The first install needs the network." }
+    }
+}
+
+/// A program that is running can't be replaced. Say so before anything is touched.
+priv fn check_not_running(exe: str) needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(exe) ?? false) { return }
+    let opened = try std.sys.Fs.open(exe, .ReadWrite)
+    match opened {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(_) => fail Problem { message: "$exe is in use. Close the app (and agents connected to it), then build again. Nothing was changed." },
+    }
+}
+
+/// Runs `blood build` for the app.
+pub fn blood_build(entry: str, dir: str, exe: str, args: [str]) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let all: Vec<str> = ["build", entry.clone(), "-o", exe.clone()]
+    for a in args { all.push(a.clone()) }
+    show_run(blood_path() ?? "blood", all.view_of(), dir)
+}
+
+pub fn build(folder: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    require_tools()?
+    let app: App = load_app(folder)?
+    let web: str = std.path.join(app.dir, "web")
+    let dist: str = std.path.join(app.dir, "dist")
+    let exe: str = std.path.join(dist, "${app.name}.exe")
+    check_not_running(exe)?
+
+    say("commands: ${gen_app(app)?}")
+    install_web(app)?
+    let pnpm: str = pnpm_path() ?? "pnpm"
+    let script: Vec<str> = ["run", "build"]
+    if !show_run(pnpm, script.view_of(), web) {
+        fail Problem { message: "the page didn't build; fix what is shown above and run `vessel build` again" }
+    }
+    make_folder(dist)?
+    if !blood_build(app.entry, app.dir, exe, []) {
+        fail Problem { message: "the program didn't build; fix what is shown above and run `vessel build` again" }
+    }
+    // Blood links a console program and refuses /SUBSYSTEM:WINDOWS. Changing the one field in the
+    // header afterwards means a double-click opens no console, and `--mcp` still talks over the
+    // pipes its MCP client gives it.
+    let objcopy: str = llvm_path("llvm-objcopy.exe") ?? "llvm-objcopy"
+    let windows: Vec<str> = ["--subsystem=windows", exe.clone()]
+    if !show_run(objcopy, windows.view_of(), dist) {
+        fail Problem { message: "llvm-objcopy failed on $exe" }
+    }
+    let pdb: str = std.path.join(dist, "${app.name}.pdb")
+    if std.sys.Fs.exists(pdb) ?? false {
+        try { std.sys.Fs.remove(pdb)? } catch { std.sys.IoError { .. } => say("note: $pdb is left over") }
+    }
+
+    let page: str = std.path.join(dist, "web")
+    remove_folder(page)?
+    let built: str = std.path.join(web, "dist")
+    for f in files_under(built)? { copy_to(std.path.join(built, f), std.path.join(page, f))? }
+    say("built $exe (keep the web folder beside it)")
+}
