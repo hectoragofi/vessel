@@ -5,7 +5,7 @@ page (React), the backend is Blood, and every app is also an MCP server: each ba
 tool an AI agent can use. An agent reads freely, but its changes are tried out first, and you approve
 them in a window of the app's own.
 
-![The approval window: claude wants to change 1 note and create 1 note](docs/images/approval.png)
+![The notes app, with its approval window: claude wants to change 1 note](docs/images/real-window.png)
 
 It is Windows only and early. Blood itself is pre-alpha. Read [Known limits](#known-limits) before
 relying on it.
@@ -148,8 +148,7 @@ Not there, or not tested:
 
 - Windows only. There is no installer, signing or update mechanism, and the running-as-a-link
   (WebAssembly) version isn't built.
-- Tests use windows that are never shown. The window and the approval dialog haven't been checked by
-  eye on a real screen.
+- The app has run on a real screen only on a clean Windows Server 2025 test machine so far.
 
 ## Updating an app
 
