@@ -25,6 +25,7 @@ You need:
 In PowerShell, in this folder:
 
 ```powershell
+blood pkg fetch                            # once: Blood's test package, from GitHub
 blood build vessel_cli.main -o bin\vessel.exe
 bin\vessel.exe doctor                      # says what is missing
 $vessel = "$PWD\bin\vessel.exe"
