@@ -94,29 +94,79 @@ test "a crash after any disk operation leaves the files fully old or fully new" 
     }
 }
 
-test "a crash during recovery is recovered from too" {
-    let kinds: Vec<str> = ["page-shuffle", "agent-flip", "undo"]
-    for kind in kinds {
-        for ok in 0..60 {
-            for again in 0..40 {
-                let last: str = ""
-                provide { std.sys.MemFs, std.sys.Clock.Test } {
-                    app_fixture()?
-                    provide { Files(["/app"], false) } {
-                        provide { TestApp } { prepare(kind) }
-                    }
-                    provide { Crash(ok, 1000000) } {
-                        provide { Files(["/app"], false) } {
-                            provide { TestApp } { change(kind) }
-                        }
-                    }
-                    provide { Crash(again, 1000000) } {
-                        provide { Files(["/app"], false) } { restart() }
-                    }
-                    provide { Files(["/app"], false) } { last = verdict(kind) }
+// One test for each kind of change: all three in one ran into the time limit for a single test.
+// The bodies are the same but for the kind, because layers can only be provided in a test itself.
+test "a crash while recovering a page's change is recovered from too" {
+    let kind = "page-shuffle"
+    for ok in 0..60 {
+        for again in 0..40 {
+            let last: str = ""
+            provide { std.sys.MemFs, std.sys.Clock.Test } {
+                app_fixture()?
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { prepare(kind) }
                 }
-                assert last == "old" || last == "new"
+                provide { Crash(ok, 1000000) } {
+                    provide { Files(["/app"], false) } {
+                        provide { TestApp } { change(kind) }
+                    }
+                }
+                provide { Crash(again, 1000000) } {
+                    provide { Files(["/app"], false) } { restart() }
+                }
+                provide { Files(["/app"], false) } { last = verdict(kind) }
             }
+            assert last == "old" || last == "new"
+        }
+    }
+}
+
+test "a crash while recovering an agent's change is recovered from too" {
+    let kind = "agent-flip"
+    for ok in 0..60 {
+        for again in 0..40 {
+            let last: str = ""
+            provide { std.sys.MemFs, std.sys.Clock.Test } {
+                app_fixture()?
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { prepare(kind) }
+                }
+                provide { Crash(ok, 1000000) } {
+                    provide { Files(["/app"], false) } {
+                        provide { TestApp } { change(kind) }
+                    }
+                }
+                provide { Crash(again, 1000000) } {
+                    provide { Files(["/app"], false) } { restart() }
+                }
+                provide { Files(["/app"], false) } { last = verdict(kind) }
+            }
+            assert last == "old" || last == "new"
+        }
+    }
+}
+
+test "a crash while recovering an undo is recovered from too" {
+    let kind = "undo"
+    for ok in 0..60 {
+        for again in 0..40 {
+            let last: str = ""
+            provide { std.sys.MemFs, std.sys.Clock.Test } {
+                app_fixture()?
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { prepare(kind) }
+                }
+                provide { Crash(ok, 1000000) } {
+                    provide { Files(["/app"], false) } {
+                        provide { TestApp } { change(kind) }
+                    }
+                }
+                provide { Crash(again, 1000000) } {
+                    provide { Files(["/app"], false) } { restart() }
+                }
+                provide { Files(["/app"], false) } { last = verdict(kind) }
+            }
+            assert last == "old" || last == "new"
         }
     }
 }

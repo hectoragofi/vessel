@@ -50,8 +50,13 @@ Update this section only with results that were actually run.
   `examples/notes/test/desktop.mjs` drives the released app there with a real mouse and keyboard, in light, dark, 150 %
   and high contrast. All jobs pass. The manager read the changes and looked at the pictures.
 
-Open: not tried on a clean Windows 10 or 11, a second monitor or with a screen reader speaking. Reads by an agent aren't limited in number, so they can grow the audit log
-without end. The owner can only undo the newest agent change from the menu; there is no history list yet.
+- 23 Dec 2026, history window, read limits, time slice and rotated logs: pkg/vessel passes 88 tests, vessel_mcp 13,
+  the host 2310 checks without a window, and all CI jobs pass, including the history window on the runner's real
+  screen. On that runner, with 3 agents flooding `notes-list` on 50 notes, the median page round trip went from about
+  20 ms to about 2 ms (idle 1.4 ms). On a slower PC it went from about
+  440 ms to about 105 ms.
+
+Open: not tried on a clean Windows 10 or 11, a second monitor or with a screen reader speaking.
 
 Rules added while joining the parts:
 
