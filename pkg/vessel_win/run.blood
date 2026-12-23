@@ -1,0 +1,214 @@
+// One loop for the window, the server, the agent endpoint and approvals. Nothing in it spins:
+// it sleeps in the window's message wait.
+namespace vessel_win
+
+/// How long the loop may sleep with no agent connected, and with one.
+priv const IDLE_MS: i64 = 100
+priv const CONNECTED_MS: i64 = 15
+priv const WIDTH: u64 = 960
+priv const HEIGHT: u64 = 680
+
+priv fn deliver(messages: [str]) needs { Native } {
+    // Without a page there is nobody to tell.
+    for m in messages { let _ = send(m) }
+}
+
+/// Opens the approval window for `id`. If it can't be shown, the answer is no.
+priv fn show(mut server: vessel.Server, id: str, mut shown: Vec<str>)
+    needs { Native, std.sys.Fs, std.sys.Clock, vessel.Session } {
+    let .Some(view) = server.approval(id) else { return }
+    if ask(approval_request(view)) {
+        shown.push(id.clone())
+        return
+    }
+    let response = server.answer(id, false)
+    deliver(response.messages.view_of())
+}
+
+/// Closes the windows of approvals that expired or were withdrawn.
+priv fn sweep(server: vessel.Server, mut shown: Vec<str>) needs { Native } {
+    let still: Vec<str> = []
+    for id in shown {
+        let waiting: bool = if server.status(.Ui, id) is .Some(s) { s.state == .Pending } else { false }
+        if waiting { still.push(id.clone()) } else { cancel(id) }
+    }
+    shown = move still
+}
+
+priv fn listed(paths: [str]) -> str {
+    let out: Vec<str> = []
+    for p in paths {
+        if out.len() == 10 {
+            out.push("and ${paths.len() - 10} more")
+            break
+        }
+        out.push(vessel.visible_line(p))
+    }
+    std.text.join(out, "\n")
+}
+
+/// What the owner has to be told about a recovery, or "".
+pub fn recovery_report(found: vessel.Recovery) -> str {
+    let out: str = ""
+    if !found.left_alone.is_empty() {
+        out.push("A change was interrupted. These files were edited since, so they were left as they are:\n${listed(found.left_alone.view_of())}\n\n")
+    }
+    if !found.damaged.is_empty() {
+        out.push("These history files are damaged, so nothing was done for them:\n${listed(found.damaged.view_of())}\n\n")
+    }
+    if !found.failed.is_empty() {
+        out.push("These could not be put back yet. Start the app again to retry:\n${listed(found.failed.view_of())}\n")
+    }
+    out
+}
+
+priv fn explain(code: i32) -> str {
+    match code {
+        2 => "The app's page is missing.",
+        40 => "Microsoft Edge WebView2 is not installed.",
+        _ => "The window stopped working (error $code).",
+    }
+}
+
+/// Takes back the newest agent change. Only the window's own menu asks for this.
+priv fn undo(mut server: vessel.Server, title: str)
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, vessel.Session } {
+    try {
+        let response = server.undo()?
+        deliver(response.messages.view_of())
+    } catch {
+        vessel.ApplyError { message, .. } => tell(title, "Nothing was undone: $message."),
+    }
+}
+
+priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, title: str)
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, vessel.Session, vessel.App } {
+    let events = Events.new()
+    let shown: Vec<str> = []
+    let closing: bool = false
+    loop {
+        let wait: i64 = if !closing && endpoint.connections() > 0 { CONNECTED_MS } else { IDLE_MS }
+        let event: Event = try {
+            events.next(wait)?
+        } catch {
+            WindowError { code } => {
+                tell(title, explain(code))
+                break
+            }
+        }
+        match event {
+            // Whatever the page sends is the page's: no message can name another caller.
+            .Message(bytes) => {
+                let response = server.handle(.Ui, bytes.view_of())
+                deliver(response.messages.view_of())
+                if response.approval is .Some(id) { show(mut server, id, mut shown) }
+            }
+            // Only the approval window makes these.
+            .Answer { id, approved } => {
+                let response = server.answer(id, approved)
+                deliver(response.messages.view_of())
+            }
+            .Closing => {
+                closing = true
+                // Agents are cut off at once, with what they left waiting. The page may still save.
+                for id in endpoint.close(mut server) { cancel(id) }
+            }
+            .Undo => undo(mut server, title),
+            .Closed => break,
+            .Ready => {}
+            .Idle => {}
+        }
+        if closing {
+            let expired = server.expire()
+            deliver(expired.messages.view_of())
+        } else {
+            let polled = endpoint.poll(mut server)
+            deliver(polled.messages.view_of())
+            for id in polled.approvals { show(mut server, id, mut shown) }
+        }
+        sweep(server, mut shown)
+    }
+    let _ = endpoint.close(mut server)
+}
+
+/// Makes the folders and the audit log. False if that can't be done.
+priv fn prepare(o: Options) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(o.data)?
+        std.sys.Fs.make_dir_all(o.state)?
+        let log: str = "${o.state}/audit.log"
+        if !std.sys.Fs.exists(log)? { std.sys.write_text(log, "")? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Runs the app until its window closes. Call it inside `vessel.Files([o.data], true)` and the
+/// app's command layer. Answers the exit status.
+pub fn run(o: Options) -> u8
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, vessel.Session, vessel.App } {
+    if o.mcp {
+        if !o.problem.is_empty() {
+            std.sys.Stdio.eprintln(o.problem)
+            return 2
+        }
+        return vessel_mcp.bridge(o.state)
+    }
+    let title: str = o.title.clone()
+    if !o.problem.is_empty() {
+        tell(title, o.problem)
+        return 2
+    }
+    if overlaps(o.data, o.state) {
+        tell(title, "The data folder and the state folder must be separate.")
+        return 2
+    }
+    if !prepare(o) {
+        tell(title, "The app's folders can't be made:\n${o.data}\n${o.state}")
+        return 1
+    }
+    let server = vessel.Server.new("${o.state}/audit.log", o.state)
+    if o.approval_ns > 0 { server.limit_approval(o.approval_ns) }
+    // Recovery takes the lock first, so a second copy stops here and touches nothing.
+    try {
+        let found = server.recover()?
+        let report: str = recovery_report(found)
+        if !report.is_empty() { tell(title, report) }
+    } catch {
+        vessel.ApplyError { message, .. } => {
+            tell(title, "$title can't start: $message.")
+            return 1
+        }
+    }
+    let endpoint: vessel_mcp.Endpoint = try {
+        vessel_mcp.Endpoint.open(mut server)?
+    } catch {
+        vessel_mcp.Setup { message } => {
+            tell(title, "$title can't start: $message.")
+            server.close()
+            return 1
+        }
+    }
+    try {
+        open(Window {
+            title: title.clone(),
+            width: WIDTH,
+            height: HEIGHT,
+            web_dir: o.web.clone(),
+            data_dir: "${o.state}/webview",
+            devtools: false,
+        })?
+    } catch {
+        WindowError { code } => {
+            tell(title, explain(code))
+            let _ = endpoint.close(mut server)
+            server.close()
+            return 1
+        }
+    }
+    serve(mut server, mut endpoint, title)
+    close()
+    server.close()
+    0
+}

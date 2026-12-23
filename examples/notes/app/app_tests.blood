@@ -1,0 +1,43 @@
+// The app's commands through the core, on a disk in memory: what the page and an agent get.
+namespace notes_app
+
+priv fn send(mut server: vessel.Server, caller: vessel.Caller, cmd: str, args: str)
+    -> vessel.Response needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let text: str = "{\"v\":1,\"id\":\"r\",\"cmd\":\"$cmd\",\"args\":$args}"
+    server.handle(caller.clone(), std.bytes.of_str(text).view_of())
+}
+
+priv fn ui(mut server: vessel.Server, cmd: str, args: str)
+    -> str needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let response = send(mut server, .Ui, cmd, args)
+    response.messages[response.messages.len() - 1].clone()
+}
+
+priv fn hash_of(text: str) -> str { vessel.hash_bytes(std.bytes.of_str(text).view_of()) }
+
+test "save and delete take the hash last read, and nothing else passes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/audit.log", "")?
+        provide { vessel.Files(["/notes"], false) } {
+            provide { notes_commands.App } {
+                let server = vessel.Server.new("/state/audit.log", "/state")
+                assert ui(mut server, "notes.save", r#"{"path":"a.md","body":"one","base_hash":null}"#).contains(hash_of("one"))
+                assert ui(mut server, "notes.save", r#"{"path":"a.md","body":"two","base_hash":null}"#).contains("\"stale\"")
+                assert ui(mut server, "notes.save", r#"{"path":"a.md","body":"two","base_hash":"x"}"#).contains("\"stale\"")
+                assert ui(mut server, "notes.save", r#"{"path":"b.md","body":"two","base_hash":"x"}"#).contains("\"not_found\"")
+                assert ui(mut server, "notes.save", "{\"path\":\"a.md\",\"body\":\"two\",\"base_hash\":\"${hash_of("one")}\"}").contains("\"ok\":true")
+                assert ui(mut server, "notes.list", "{}").contains("\"title\":\"two\"")
+                assert ui(mut server, "notes.read", r#"{"path":"a.md"}"#).contains("\"body\":\"two\"")
+                assert ui(mut server, "notes.read", r#"{"path":"b.md"}"#).contains("\"not_found\"")
+                assert ui(mut server, "notes.delete", "{\"path\":\"a.md\",\"base_hash\":\"${hash_of("one")}\"}").contains("\"stale\"")
+                let asked = send(mut server, .Agent { name: "bot" }, "notes.delete", "{\"path\":\"a.md\",\"base_hash\":\"${hash_of("two")}\"}")
+                assert asked.approval.is_some() && std.sys.Fs.exists("/notes/a.md")?
+                assert ui(mut server, "notes.delete", "{\"path\":\"a.md\",\"base_hash\":\"${hash_of("two")}\"}").contains("\"ok\":true")
+                assert !std.sys.Fs.exists("/notes/a.md")?
+                assert ui(mut server, "notes.delete", r#"{"path":"a.md","base_hash":"x"}"#).contains("\"not_found\"")
+            }
+        }
+    }
+}

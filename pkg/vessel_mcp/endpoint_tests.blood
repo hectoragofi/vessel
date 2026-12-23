@@ -106,6 +106,7 @@ priv fn channel(mut server: vessel.Server, base: str)
         let _ = endpoint.poll(mut server)
     }
     let real = agent(mut endpoint, mut server, where.key.view_of(), mut approvals)
+    assert endpoint.connections() >= 1 && endpoint.connections() <= MAX_CONNECTIONS
     for fd in idle { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 
     // Very many requests are each answered, in order.
@@ -141,6 +142,7 @@ priv fn channel(mut server: vessel.Server, base: str)
     for i in 0..20 { let _ = endpoint.poll(mut server) }
 
     let _ = endpoint.close(mut server)
+    assert endpoint.connections() == 0
     let left: bool = std.sys.Fs.exists("$base/state/$ENDPOINT_FILE") ?? true
     assert !left
 }

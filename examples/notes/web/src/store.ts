@@ -101,6 +101,7 @@ export class NotesStore {
   constructor(client: Client<Commands, Events>) {
     this.client = client;
     client.on("vessel.changed", (data) => void this.outsideChange(changedPaths(data)));
+    client.on("vessel.closing", () => void this.close());
   }
 
   subscribe = (listener: () => void) => {
@@ -401,7 +402,8 @@ export class NotesStore {
           return;
         }
         const body = before?.phase === "ready" ? before.text : theirs;
-        if (disk !== null) await this.client.invoke("notes.delete", { path });
+        // The hash makes a change that lands now fail the delete instead of going with it.
+        if (disk !== null) await this.client.invoke("notes.delete", { path, base_hash: disk.hash });
         this.drop(path);
         this.set({
           notes: this.state.notes.filter((n) => n.path !== path),
@@ -444,6 +446,15 @@ export class NotesStore {
   dismissNotice() {
     if (this.state.notice) this.set({ notice: null });
     else this.set({ deleted: [] });
+  }
+
+  /** The window is closing: nothing that was typed may be lost, so a conflict is saved as a copy. */
+  close(): Promise<unknown> {
+    return Promise.all(
+      [...this.state.docs.values()]
+        .filter(isUnsaved)
+        .map((doc) => (doc.conflict ? this.keepBoth(doc.path) : this.save(doc.path))),
+    );
   }
 
   /** Saves everything now, for when the window is hidden or closing. */

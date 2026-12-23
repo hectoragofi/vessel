@@ -100,7 +100,7 @@ int wmain(int argc, wchar_t **argv) {
     uint8_t *buf = malloc(cap);
     for (;;) {
         int32_t kind;
-        int64_t got = vessel_win_next(buf, cap, &kind);
+        int64_t got = vessel_win_next(buf, cap, &kind, -1);
         if (got < 0 && errno == ERANGE) {
             cap = (size_t)vessel_win_pending();
             buf = realloc(buf, cap);
@@ -119,7 +119,7 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (kind == VESSEL_WIN_CLOSED) {
             LOG("event closed");
-            got = vessel_win_next(buf, cap, &kind);
+            got = vessel_win_next(buf, cap, &kind, -1);
             LOG("next after closed => %d errno=%d", (int)got, errno);
             break;
         }

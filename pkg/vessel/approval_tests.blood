@@ -179,3 +179,36 @@ test "changes that don't touch what the command relied on leave the approval goo
         }
     }
 }
+
+test "the time to answer can be shortened and never lengthened" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                server.limit_approval(2_000_000_000)
+                server.limit_approval(APPROVAL_NS * 2)
+                let .Some(id) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"late"}"#).approval else { return }
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                assert server.approval(id).is_none()
+                let _ = server.answer(id, true)
+                assert tree() == start() && state_is(server, id, .Expired)
+            }
+        }
+    }
+}
+
+test "a file with a NUL or bytes that are not text is shown as size and hash" {
+    let nul: Vec<u8> = [97, 0, 98]
+    let bad: Vec<u8> = [255, 254]
+    let good: Vec<u8> = [104, 105]
+    assert shown(.File(nul.clone())) == "<binary, 3 bytes, ${hash_bytes(nul.view_of())}>"
+    assert shown(.File(bad.clone())) == "<binary, 2 bytes, ${hash_bytes(bad.view_of())}>"
+    assert shown(.File(good)) == "hi"
+    // Left as they are, so the window can mark real hidden characters and not typed codes.
+    let tricky: str = "a\r\n\u{202E}b<U+202E>"
+    let raw: Vec<u8> = []
+    for i in 0..tricky.len() { raw.push(tricky.byte(i)) }
+    assert shown(.File(raw)) == tricky
+    assert shown(.Dir) == "<folder>"
+}

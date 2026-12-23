@@ -1,0 +1,63 @@
+// What the approval window is given. File text and arguments go in unchanged: the window writes
+// hidden characters out as codes and marks them.
+namespace vessel_win
+
+@derive(std.Json)
+priv struct Line {
+    priv path: str
+    priv kind: str
+    priv old: str
+    priv new: str
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv id: str
+    priv caller: str
+    priv command: str
+    priv summary: str
+    priv details: str
+    priv preview: bool
+    priv changes: Vec<Line>
+    priv source: str
+}
+
+/// The caller without the core's own `agent:` in front: the window says itself who is asking.
+priv fn name_of(caller: str) -> str {
+    let prefix: str = "agent:"
+    if caller.starts_with(prefix) { caller[prefix.len()..caller.len()].clone() } else { caller.clone() }
+}
+
+priv const MAX_SUMMARY: u64 = 20
+
+priv fn summary_of(changes: [vessel.ChangeView]) -> str {
+    if changes.is_empty() { return "no file changes" }
+    let parts: Vec<str> = []
+    for c in changes {
+        if parts.len() == MAX_SUMMARY {
+            parts.push("and ${changes.len() - MAX_SUMMARY} more")
+            break
+        }
+        parts.push("${c.kind} ${c.path}")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// The request for `vessel_win_ask`. Only the core's caller text decides the source, and nothing
+/// an agent sends can make it read as the page.
+pub fn approval_request(view: vessel.ApprovalView) -> str {
+    let changes: Vec<Line> = []
+    for c in view.changes {
+        changes.push(Line { path: c.path.clone(), kind: c.kind.clone(), old: c.old.clone(), new: c.new.clone() })
+    }
+    std.json.encode(Request {
+        id: view.id.clone(),
+        caller: name_of(view.caller),
+        command: view.command.clone(),
+        summary: summary_of(view.changes.view_of()),
+        details: view.args.clone(),
+        preview: true,
+        changes: move changes,
+        source: if view.caller == "ui" { "page" } else { "agent" },
+    })
+}

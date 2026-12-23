@@ -36,8 +36,24 @@ Update this section only with results that were actually run.
 - 23 Dec 2026, Windows host: 2243 checks without a window and 111 with hidden windows pass, rerun by the manager.
   Windows Sandbox doesn't start on this PC, so nobody has seen it on a real screen yet.
 
-Open: the approval window isn't connected yet. Reads by an agent aren't limited in number, so they can grow the
-audit log without end.
+- 23 Dec 2026, notes app: window, core, generated commands, page and agent access joined in `examples/notes`.
+  `examples/notes/test/e2e.mjs` passes 26 checks, twice in a row, with a real MCP client, real files and 12 kills.
+  All other suites pass too (core 78, MCP 12, host 2276 and 198). Rerun by the manager. notes.exe is 1.4 MB and uses
+  18 MB of memory, about 350 MB with WebView2. The page loads in about half a second.
+
+Open: nobody has seen it on a real screen. Reads by an agent aren't limited in number, so they can grow the audit log
+without end. The owner can only undo the newest agent change from the menu; there is no history list yet. No
+`vessel new`, `dev` or `build` yet, and no README.
+
+Rules added while joining the parts:
+
+- `pkg/vessel_win` holds the run loop. `vessel_win_next` takes a timeout and returns kind 0 when it runs out.
+- Closing the window hides it and sends `vessel.closing`. The page then has 500 ms to save; a slower save is lost.
+- `ApprovalView` holds file text and arguments unchanged. The window writes hidden characters out as codes and marks
+  them. Another host must do the same or use `vessel.visible`.
+- `notes.delete` needs `base_hash`. The hash from `notes.read` is of the text it returned.
+- A new C file goes in both `pkg/vessel_win/package.blood` and `build.ps1`.
+- notes.exe needs the Visual C++ runtime (`VCRUNTIME140.dll`).
 
 ## Layout
 

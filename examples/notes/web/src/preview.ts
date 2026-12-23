@@ -67,9 +67,13 @@ export function previewHost(search: string) {
         files.set(path, { body, modified_ms: Date.now() });
         return { ...info(path), hash: hashOf(body) };
       }
-      case "notes.delete":
-        if (!files.delete(path)) throw new VesselError("not_found", `${path} does not exist.`);
-        return null;
+      case "notes.delete": {
+        const file = files.get(path);
+        if (!file) throw new VesselError("not_found", `${path} does not exist.`);
+        if (hashOf(file.body) !== base_hash) throw new VesselError("stale", `${path} changed since it was read.`);
+        files.delete(path);
+        return true;
+      }
       default:
         throw new VesselError("unknown_command", `No command ${command}.`);
     }

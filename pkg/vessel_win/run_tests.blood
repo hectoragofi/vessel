@@ -1,0 +1,42 @@
+namespace vessel_win
+
+priv fn defaults() -> Options {
+    Options { title: "t", data: "C:/u/Documents/N", state: "C:/u/AppData/N", web: "C:/app/web", mcp: false, approval_ns: 0, problem: "" }
+}
+
+test "arguments override the folders and can only shorten an approval" {
+    let args: Vec<str> = ["--data", "D:/x", "--mcp", "--state", "D:/s", "--expire-ms", "1500"]
+    let o = parse_args(args.view_of(), defaults())
+    assert o.problem.is_empty() && o.mcp && o.data == "D:/x" && o.state == "D:/s" && o.approval_ns == 1_500_000_000
+    let none = parse_args([], defaults())
+    assert none.problem.is_empty() && !none.mcp && none.data == "C:/u/Documents/N" && none.approval_ns == 0
+    for bad in ["--expire-ms 600001", "--expire-ms 0", "--expire-ms x", "--data", "--devtools", "--dev-url http://x"] {
+        let words = bad.split(" ")
+        assert !parse_args(words.view_of(), defaults()).problem.is_empty()
+    }
+}
+
+test "the state folder may not be inside the data folder, or around it" {
+    assert overlaps("C:/u/notes", "C:\\u\\NOTES\\state")
+    assert overlaps("C:/u/notes/state", "C:/u/notes")
+    assert overlaps("C:/u/notes", "C:/u/notes")
+    assert !overlaps("C:/u/notes", "C:/u/notes-state")
+}
+
+test "the owner is told what recovery left and what was damaged, and nothing otherwise" {
+    assert recovery_report(vessel.Recovery { rolled_back: 2, left_alone: [], damaged: [], failed: [] }).is_empty()
+    let left: Vec<str> = ["a.md"]
+    let damaged: Vec<str> = ["0001.pending"]
+    let report = recovery_report(vessel.Recovery { left_alone: move left, damaged: move damaged, failed: [] })
+    assert report.contains("a.md") && report.contains("0001.pending") && report.contains("damaged")
+}
+
+test "an approval request says who asks, and only the page is the page" {
+    let changes: Vec<vessel.ChangeView> = []
+    changes.push(vessel.ChangeView { path: "a.md", kind: "edit", old: "1", new: "2" })
+    let agent = approval_request(vessel.ApprovalView { id: "a1", caller: "agent:ui", command: "notes.save", args: "{}", changes: move changes })
+    assert agent.contains("\"caller\":\"ui\"")
+    assert agent.contains("\"source\":\"agent\"") && agent.contains("\"summary\":\"edit a.md\"") && agent.contains("\"preview\":true")
+    let page = approval_request(vessel.ApprovalView { id: "a2", caller: "ui", command: "notes.save", args: "{}", changes: [] })
+    assert page.contains("\"source\":\"page\"") && page.contains("no file changes")
+}

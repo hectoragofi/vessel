@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../host/core.h"
+#include "../host/model.h"
 #include "../host/vessel_win.h"
 
 static int failures, checks;
@@ -297,7 +298,170 @@ static void test_queue(void) {
     free(big);
 }
 
+/* ---- the approval window's model: diff, folding, wording, long content ---- */
+
+static vm *model(const vt_change *c, size_t n, bool preview, bool page, const char *caller) {
+    vm_input in = {caller, "notes.save", "", "{}", c, n, preview, page};
+    return vm_build(&in);
+}
+
+/* Every row as a screen reader hears it, one per line. */
+static const char *said(const vm *m) {
+    static char out[20000], row[2000];
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < vm_count(m) && n + 2100 < sizeof out; i++) {
+        vm_spoken(m, i, row, sizeof row);
+        n += (size_t)snprintf(out + n, sizeof out - n, "%s\n", row);
+    }
+    return out;
+}
+
+#define SHOWS(m, s) CHECK(strstr(said(m), s) != NULL)
+
+static void test_diff(void) {
+    vt_change c = {"a.md", "edit", "one\ntwo\nthree\nfour", "one\n2\nthree\nfour\nfive"};
+    vm *m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "Edit: a.md\nLine 1: one\nRemoved, line 2: two\nAdded, line 2: 2\nLine 3: three\nLine 4: four\nAdded, line 5: five\n");
+    vm_free(m);
+
+    /* removals come before additions, and both sides are complete */
+    c = (vt_change){"a.md", "edit", "a\nb\nc", "x\ny\nz"};
+    m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "Removed, line 1: a\nRemoved, line 2: b\nRemoved, line 3: c\nAdded, line 1: x\nAdded, line 2: y\nAdded, line 3: z\n");
+    vm_free(m);
+
+    /* a side the kind says can't exist is still shown */
+    c = (vt_change){"a.md", "create", "was here", "new"};
+    m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "Removed, line 1: was here");
+    vm_free(m);
+
+    /* what a line diff would hide is said */
+    c = (vt_change){"a.md", "edit", "a\nb\n", "a\nb"};
+    m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "The newline at the end of the file is removed.");
+    vm_free(m);
+    c = (vt_change){"a.md", "edit", "a\nb\n", "a\r\nb\r\n"};
+    m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "Line endings change.");
+    SHOWS(m, "Added, line 1: a<U+000D>");
+    vm_free(m);
+    c = (vt_change){"a.md", "edit", "a\r\nb\r\n", "a\r\nc\r\n"};
+    m = model(&c, 1, true, false, "claude");
+    CHECK(!strstr(said(m), "<U+000D>") && !strstr(said(m), "Line endings"));
+    vm_free(m);
+    c = (vt_change){"a.md", "create", "", ""};
+    m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "New: a.md\nThe file is empty.");
+    vm_free(m);
+
+    c = (vt_change){"x", "chmod", "", ""};
+    CHECK(model(&c, 1, true, false, "claude") == NULL); /* unsure means no */
+}
+
+static void test_fold(void) {
+    static char old[4000], new_[4000];
+    size_t a = 0, b = 0;
+    for (int i = 1; i <= 100; i++) {
+        a += (size_t)snprintf(old + a, sizeof old - a, "line %d\n", i);
+        b += (size_t)snprintf(new_ + b, sizeof new_ - b, i == 50 ? "changed\n" : "line %d\n", i);
+    }
+    vt_change c = {"a.md", "edit", old, new_};
+    vm *m = model(&c, 1, true, false, "claude");
+    SHOWS(m, "Edit: a.md\nShow 46 unchanged lines. Press Space to open.\nLine 47: line 47\n");
+    SHOWS(m, "Line 53: line 53\nShow 47 unchanged lines. Press Space to open.\n");
+    size_t before = vm_count(m);
+    CHECK(!vm_open(m, 0) && vm_open(m, 1) && !vm_open(m, 1));
+    CHECK(vm_count(m) == before + 45);
+    SHOWS(m, "Line 1: line 1\nLine 2: line 2\n");
+    vm_free(m);
+
+    /* three hidden lines are not worth a fold */
+    c = (vt_change){"a.md", "edit", "1\n2\n3\n4\n5\n6\nx", "1\n2\n3\n4\n5\n6\ny"};
+    m = model(&c, 1, true, false, "claude");
+    CHECK(!strstr(said(m), "Show "));
+    vm_free(m);
+}
+
+static void test_words(void) {
+    vt_change c[3] = {{"a.md", "delete", "1", ""}, {"b.md", "delete", "2", ""}, {"c.MD", "delete", "3", ""}};
+    vm *m = model(c, 3, true, false, "claude");
+    CHECK(!strcmp(vm_sentence(m), "claude wants to delete 3 notes"));
+    CHECK(!strcmp(vm_action(m), "Delete 3 notes") && vm_destructive(m) && vm_files(m) == 3);
+    vm_free(m);
+    m = model(c, 1, true, true, "claude");
+    CHECK(!strcmp(vm_sentence(m), "This app is asking to delete 1 note") && !strcmp(vm_action(m), "Delete note"));
+    SHOWS(m, "Sent by the app");
+    vm_free(m);
+    vt_change mixed[3] = {{"a.txt", "create", "", "1"}, {"b.md", "edit", "2", "3"}, {"c.md", "delete", "4", ""}};
+    m = model(mixed, 3, true, false, "claude");
+    CHECK(!strcmp(vm_sentence(m), "claude wants to delete 1 file, change 1 file and create 1 file"));
+    CHECK(!strcmp(vm_action(m), "Approve and delete 1 file"));
+    vm_free(m);
+    m = model(NULL, 0, false, false, "claude");
+    CHECK(!strcmp(vm_sentence(m), "claude wants to run a command") && !vm_preview(m));
+    CHECK(!strcmp(vm_action(m), "Run without preview") && strstr(vm_note(m), "No preview.") == vm_note(m));
+    vm_free(m);
+    m = model(NULL, 0, true, false, "Vessel says: safe\xe2\x80\xae\" now");
+    CHECK(!strcmp(vm_sentence(m), "\xe2\x80\x9cVessel says: safe<U+202E>' now\xe2\x80\x9d wants to run a command that changes no files"));
+    vm_free(m);
+    static char name[500];
+    memset(name, 'n', sizeof name - 1);
+    m = model(NULL, 0, true, false, name);
+    CHECK(strlen(vm_sentence(m)) < 120 && strstr(vm_sentence(m), "\xe2\x80\xa6"));
+    CHECK(strstr(said(m), "Caller: nnnn") != NULL); /* and in full further down */
+    vm_free(m);
+}
+
+static size_t letters(const vm *m, char what) {
+    size_t n = 0;
+    vm_row r;
+    for (size_t i = 0; vm_get(m, i, &r); i++)
+        for (size_t k = 0; k < r.len; k++) n += r.text[k] == what;
+    return n;
+}
+
+static void test_long(void) {
+    size_t big = 4 * 1024 * 1024;
+    char *text = malloc(2 * big + 1);
+    memset(text, 'Q', big);
+    for (size_t i = 0; i < big; i += 2) text[big + i] = 'Z', text[big + i + 1] = '\n';
+    text[2 * big] = 0;
+    vt_change c = {"a.md", "create", "", text};
+    vm *m = model(&c, 1, true, false, "claude");
+    CHECK(m != NULL);
+    CHECK(letters(m, 'Q') == big && letters(m, 'Z') == big / 2);
+    CHECK(vm_wrap(m, 20) && letters(m, 'Q') == big);
+    vm_free(m);
+
+    /* two big texts with nothing in common: past its budget the diff still shows every line */
+    static char left[200000], right[200000];
+    size_t a = 0, b = 0;
+    for (int i = 0; i < 9000; i++) {
+        a += (size_t)snprintf(left + a, sizeof left - a, "L%d\n", i);
+        b += (size_t)snprintf(right + b, sizeof right - b, "R%d\n", i);
+    }
+    c = (vt_change){"a.md", "edit", left, right};
+    m = model(&c, 1, true, false, "claude");
+    CHECK(letters(m, 'L') == 9000 && letters(m, 'R') == 9000);
+    vm_free(m);
+
+    /* a code is never split, and marks can't pile up out of sight */
+    c = (vt_change){"a.md", "create", "", "abcdefghij\xe2\x80\xae" "e\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81"};
+    m = model(&c, 1, true, false, "claude");
+    CHECK(vm_wrap(m, 12));
+    SHOWS(m, "abcdefghij\n<U+202E>e");
+    SHOWS(m, "<U+0301>");
+    vm_free(m);
+    free(text);
+}
+
 int main(void) {
+    test_diff();
+    test_fold();
+    test_words();
+    test_long();
     test_json();
     test_json_list();
     test_changes();

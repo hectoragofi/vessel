@@ -1,0 +1,92 @@
+// The command line of an app.
+namespace vessel_win
+
+/// What an app was asked to do.
+pub struct Options {
+    pub title: str
+    /// The folder the commands work in.
+    pub data: str
+    /// History, audit log, agent endpoint and browser profile. Outside `data`.
+    pub state: str
+    pub web: str
+    /// Run as the `--mcp` bridge.
+    pub mcp: bool
+    /// A shorter time to answer an approval, in nanoseconds. 0 keeps the core's.
+    pub approval_ns: u64
+    /// Why the app can't start, if it can't.
+    pub problem: str
+}
+
+priv const MAX_EXPIRE_MS: u64 = 600_000
+
+/// Reads `--data <folder>`, `--state <folder>`, `--mcp` and `--expire-ms <n>` (which can only
+/// shorten an approval's life) over the defaults.
+pub fn parse_args(args: [str], defaults: Options) -> Options {
+    let out: Options = Options {
+        title: defaults.title.clone(),
+        data: defaults.data.clone(),
+        state: defaults.state.clone(),
+        web: defaults.web.clone(),
+        mcp: false,
+        approval_ns: 0,
+        problem: defaults.problem.clone(),
+    }
+    let at: u64 = 0
+    while at < args.len() {
+        let name: str = args[at].clone()
+        if name == "--mcp" {
+            out.mcp = true
+            at += 1
+            continue
+        }
+        if at + 1 >= args.len() {
+            out.problem = "unknown argument `$name`, or its value is missing"
+            break
+        }
+        let value: str = args[at + 1].clone()
+        if name == "--data" && !value.is_empty() {
+            out.data = value.clone()
+        } else if name == "--state" && !value.is_empty() {
+            out.state = value.clone()
+        } else if name == "--expire-ms" {
+            let ms: u64 = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if ms == 0 || ms > MAX_EXPIRE_MS { out.problem = "--expire-ms takes 1 to $MAX_EXPIRE_MS" }
+            else { out.approval_ns = ms * 1_000_000 }
+        } else {
+            out.problem = "unknown argument `$name`"
+            break
+        }
+        at += 2
+    }
+    out
+}
+
+priv fn folder(path: str) -> str { "${path.replace("\\", "/")}/" }
+
+priv fn inside(path: str, parent: str) -> bool {
+    parent.len() <= path.len() && path.is_char_boundary(parent.len())
+        && std.text.eq_fold(path[0..parent.len()].clone(), parent)
+}
+
+/// Whether one folder is, or is inside, the other: commands must never reach the state folder.
+pub fn overlaps(a: str, b: str) -> bool {
+    inside(folder(a), folder(b)) || inside(folder(b), folder(a))
+}
+
+/// The options of an app: data in `%USERPROFILE%\Documents\<documents>`, state in
+/// `%LOCALAPPDATA%\<local>`, the page in `web` beside the program.
+pub fn options(title: str, documents: str, local: str) -> Options needs { Native, std.sys.Env } {
+    let profile: str = std.sys.Env.var("USERPROFILE") ?? ""
+    let appdata: str = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let here: str = exe_folder()
+    let missing: bool = profile.is_empty() || appdata.is_empty() || here.is_empty()
+    parse_args(std.os.args().view_of(), Options {
+        title: title.clone(),
+        data: "$profile\\Documents\\$documents",
+        state: "$appdata\\$local",
+        web: "$here\\web",
+        mcp: false,
+        approval_ns: 0,
+        problem: if missing { "the profile folders can't be found" } else { "" },
+    })
+}

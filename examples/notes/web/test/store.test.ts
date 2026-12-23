@@ -130,7 +130,10 @@ describe("notes store", () => {
 
   it("opens the panel when the file was deleted, and can recreate it", async () => {
     store.edit("ideas.md", "mine");
-    await host.transport.send(JSON.stringify({ v: 1, id: "x", cmd: "notes.delete", args: { path: "ideas.md" } }));
+    const { hash } = doc();
+    await host.transport.send(
+      JSON.stringify({ v: 1, id: "x", cmd: "notes.delete", args: { path: "ideas.md", base_hash: hash } }),
+    );
     await settle();
     expect(doc().conflict).toEqual({ theirs: null, hash: null });
     await store.keepMine("ideas.md");
@@ -170,6 +173,23 @@ describe("notes store", () => {
     host.transport.emit("vessel.changed", { paths: ["IDEAS.md"] });
     await settle();
     expect(commands()).toEqual(["notes.list", "notes.read"]);
+  });
+
+  it("saves what is unsaved when the window closes", async () => {
+    store.edit("ideas.md", "typed just before closing");
+    host.transport.emit("vessel.closing", null);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(disk()).toBe("typed just before closing");
+  });
+
+  it("keeps a conflicting edit as a copy when the window closes", async () => {
+    store.edit("ideas.md", "mine");
+    host.controls.change("ideas.md", "agent");
+    await settle();
+    host.transport.emit("vessel.closing", null);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(disk()).toBe("agent");
+    expect(disk("ideas (my edits).md")).toBe("mine");
   });
 
   it("makes safe file names", () => {

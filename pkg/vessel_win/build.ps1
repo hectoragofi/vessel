@@ -15,14 +15,14 @@ function Invoke-Tool($exe) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
-$objs = foreach ($name in 'json', 'policy', 'text', 'queue', 'vessel_win', 'approve') {
+$objs = foreach ($name in 'json', 'policy', 'text', 'queue', 'model', 'draw', 'vessel_win', 'approve') {
     Invoke-Tool clang.exe @cflags -c "$root\host\$name.c" -o "$out\obj\$name.obj" | Out-Host
     "$out\obj\$name.obj"
 }
 Invoke-Tool llvm-lib.exe /nologo "/out:$out\vessel_win.lib" @objs "$root\host\webview2\WebView2LoaderStatic.lib"
 
 # The unit tests link only the pure files, so they cannot open a window.
-Invoke-Tool clang.exe @cflags "$root\test\unit.c" "$out\obj\json.obj" "$out\obj\policy.obj" "$out\obj\text.obj" "$out\obj\queue.obj" -o "$out\unit.exe"
+Invoke-Tool clang.exe @cflags "$root\test\unit.c" "$out\obj\json.obj" "$out\obj\policy.obj" "$out\obj\text.obj" "$out\obj\queue.obj" "$out\obj\model.obj" -o "$out\unit.exe"
 & "$out\unit.exe"
 if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
 
@@ -35,7 +35,7 @@ $hobjs = foreach ($name in 'vessel_win', 'approve') {
     Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN -c "$root\host\$name.c" -o "$out\hidden\$name.obj" | Out-Host
     "$out\hidden\$name.obj"
 }
-Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN "$root\test\hidden.c" @hobjs "$out\obj\json.obj" "$out\obj\policy.obj" "$out\obj\text.obj" "$out\obj\queue.obj" "$root\host\webview2\WebView2LoaderStatic.lib" @libs -lgdi32 -ldwmapi -o "$out\hidden\hidden.exe"
+Invoke-Tool clang.exe @cflags -DVESSEL_TEST_HIDDEN "$root\test\hidden.c" @hobjs "$out\obj\json.obj" "$out\obj\policy.obj" "$out\obj\text.obj" "$out\obj\queue.obj" "$out\obj\model.obj" "$out\obj\draw.obj" "$root\host\webview2\WebView2LoaderStatic.lib" @libs -lgdi32 -ldwmapi -o "$out\hidden\hidden.exe"
 
 $hooks = & "$llvm\llvm-nm.exe" "$out\obj\vessel_win.obj" "$out\obj\approve.obj" | Select-String 'vwt_'
 if ($hooks) { throw "test hooks in the normal build: $hooks" }

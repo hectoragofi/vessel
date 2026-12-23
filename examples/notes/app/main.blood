@@ -1,0 +1,12 @@
+namespace notes_app
+
+pub fn main() -> u8 {
+    let status: u8 = 0
+    provide { std.sys.Host, vessel_win.Native } {
+        let app = vessel_win.options("Notes", "Vessel Notes", "VesselNotes")
+        provide { vessel.Files([app.data.clone()], true) } {
+            provide { notes_commands.App } { status = vessel_win.run(app) }
+        }
+    }
+    status
+}

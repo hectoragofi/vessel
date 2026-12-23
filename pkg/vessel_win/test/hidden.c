@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include <commctrl.h>
 
 #include "../host/vessel_win.h"
 #include "../host/win.h"
@@ -17,6 +18,7 @@
 #endif
 
 static int failures, checks;
+extern int vwt_theme; /* approve.c, hidden build only */
 static const wchar_t *out_dir;
 #define LOG(...) do { printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 #define CHECK(x, name) do { checks++; bool ok_ = (x); if (!ok_) failures++; LOG("%s %s", ok_ ? "PASS" : "FAIL", name); } while (0)
@@ -65,7 +67,7 @@ static DWORD WINAPI watchdog(void *unused) {
         DWORD pid = 0;
         EnumWindows(inspect, (LPARAM)&bad);
         if (front) GetWindowThreadProcessId(front, &pid);
-        bool stole = front && in_tree(pid), late = GetTickCount64() - start > 180000;
+        bool stole = front && in_tree(pid), late = GetTickCount64() - start > 300000;
         if (bad || stole || late) {
             wchar_t cls[128] = L"";
             if (bad || stole) GetClassNameW(bad ? bad : front, cls, 128);
@@ -104,21 +106,37 @@ static void save_base64(const char *json, const char *name) {
     fclose(f);
 }
 
-/* The dialog paints itself into our own bitmap (WM_PRINT): no screen capture. */
+/* The dialog paints itself into our own bitmap (WM_PRINT): no screen capture. Its frame is
+ * never asked for, and the controls are printed one by one: printing a hidden top-level window
+ * with its frame and children marks it visible for that moment. */
+static bool seen_visible;
+
 static void save_window(HWND w, const char *name) {
-    RECT r;
-    GetWindowRect(w, &r);
-    int cx = r.right - r.left, cy = r.bottom - r.top;
-    BITMAPINFO bi = {.bmiHeader = {sizeof(BITMAPINFOHEADER), cx, -cy, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
+    RECT c;
+    GetClientRect(w, &c);
+    int width = c.right, height = c.bottom;
+    BITMAPINFO bi = {.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
     void *bits = NULL;
     HDC dc = CreateCompatibleDC(NULL);
     HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
     HGDIOBJ old = SelectObject(dc, bm);
-    SendMessageW(w, WM_PRINT, (WPARAM)dc, PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+    SendMessageW(w, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT | PRF_ERASEBKGND);
+    for (HWND child = GetWindow(w, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!(GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE)) continue;
+        RECT r;
+        GetWindowRect(child, &r);
+        MapWindowPoints(NULL, w, (POINT *)&r, 2);
+        int state = SaveDC(dc);
+        SetViewportOrgEx(dc, r.left, r.top, NULL);
+        IntersectClipRect(dc, 0, 0, r.right - r.left, r.bottom - r.top);
+        SendMessageW(child, WM_PRINT, (WPARAM)dc, PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+        seen_visible |= IsWindowVisible(w);
+        RestoreDC(dc, state);
+    }
     GdiFlush();
     FILE *f = out_file(name);
     if (f) {
-        DWORD size = (DWORD)(cx * cy * 4);
+        DWORD size = (DWORD)(width * height * 4);
         BITMAPFILEHEADER h = {0x4d42, 54 + size, 0, 0, 54};
         fwrite(&h, sizeof h, 1, f);
         fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f);
@@ -152,12 +170,12 @@ static bool saw_exactly(const char *s) {
 
 /* Reads one event; false on error. Echoes short messages back to the page. */
 static bool step(int32_t *kind) {
-    int64_t n = vessel_win_next(buf, cap, kind);
+    int64_t n = vessel_win_next(buf, cap, kind, -1);
     if (n < 0 && errno == ERANGE) {
         erange_count++;
         cap = (size_t)vessel_win_pending();
         buf = realloc(buf, cap);
-        n = vessel_win_next(buf, cap, kind);
+        n = vessel_win_next(buf, cap, kind, -1);
     }
     if (n < 0) return false;
     if (*kind == VESSEL_WIN_READY) ready_count++;
@@ -216,7 +234,45 @@ static void page_click(const char *id) {
 static const char *shot_name;
 static bool auto_deny;
 static int shown_count;
-static struct { HWND hwnd; bool disabled_at_start, default_is_deny, visible; char text[60000]; } view;
+static struct {
+    HWND hwnd;
+    bool disabled_at_start, default_is_deny, visible;
+    char text[60000], sentence[600], note[400], action[200];
+} view;
+
+/* ---- what the window says ---- */
+
+static void utf8_of(HWND w, char *out, int cap) {
+    wchar_t text[600];
+    GetWindowTextW(w, text, 600);
+    if (!WideCharToMultiByte(CP_UTF8, 0, text, -1, out, cap, NULL, NULL)) out[0] = 0;
+}
+
+static size_t rows(void) { return (size_t)SendMessageW(GetDlgItem(view.hwnd, 102), LVM_GETITEMCOUNT, 0, 0); }
+
+/* The words of a row, as a screen reader gets them. */
+static const char *row_text(size_t i) {
+    static char out[4096];
+    wchar_t text[1024] = L"";
+    LVITEMW item = {.pszText = text, .cchTextMax = 1024};
+    SendMessageW(GetDlgItem(view.hwnd, 102), LVM_GETITEMTEXTW, (WPARAM)i, (LPARAM)&item);
+    if (!WideCharToMultiByte(CP_UTF8, 0, item.pszText, -1, out, sizeof out, NULL, NULL)) out[0] = 0;
+    return out;
+}
+
+/* All rows, one per line. */
+static void read_rows(void) {
+    size_t n = 0, count = rows();
+    view.text[0] = 0;
+    for (size_t i = 0; i < count && n + 4100 < sizeof view.text; i++)
+        n += (size_t)snprintf(view.text + n, sizeof view.text - n, "%s\n", row_text(i));
+}
+
+static size_t find_row(const char *start) {
+    for (size_t i = 0, n = rows(); i < n; i++)
+        if (!strncmp(row_text(i), start, strlen(start))) return i;
+    return (size_t)-1;
+}
 
 static void press(HWND w, WORD vk) {
     PostMessageW(w, WM_KEYDOWN, vk, 1);
@@ -229,11 +285,10 @@ static void on_dialog(HWND d) {
     view.disabled_at_start = !IsWindowEnabled(GetDlgItem(d, 101));
     view.default_is_deny = LOWORD(SendMessageW(d, DM_GETDEFID, 0, 0)) == 100;
     view.visible = IsWindowVisible(d);
-    wchar_t *w = malloc(30000 * sizeof *w);
-    GetDlgItemTextW(d, 102, w, 30000);
-    view.text[0] = 0;
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, view.text, sizeof view.text, NULL, NULL);
-    free(w);
+    read_rows();
+    utf8_of(GetDlgItem(d, 103), view.sentence, sizeof view.sentence);
+    utf8_of(GetDlgItem(d, 104), view.note, sizeof view.note);
+    utf8_of(GetDlgItem(d, 101), view.action, sizeof view.action);
     if (shot_name) save_window(d, shot_name);
     shot_name = NULL;
     if (auto_deny) press(GetDlgItem(d, 100), VK_SPACE);
@@ -264,7 +319,7 @@ static const char *wait_answer(void) {
         while (vessel_win_pending() > 0) {
             int32_t kind;
             static uint8_t one[5 * 1024 * 1024];
-            int64_t n = vessel_win_next(one, sizeof one, &kind);
+            int64_t n = vessel_win_next(one, sizeof one, &kind, -1);
             if (n < 0) return got;
             if (kind == VESSEL_WIN_MESSAGE) page_messages++;
             if (kind == VESSEL_WIN_ANSWER) {
@@ -312,6 +367,215 @@ static int approval_windows(void) {
     return window_count;
 }
 
+/* A request with these changes; each is {path, kind, old, new}, already escaped for JSON. */
+static char *request_of(const char *id, const char *extra, const char *const (*c)[4], size_t count) {
+    size_t cap = 600 + strlen(extra);
+    for (size_t i = 0; i < count; i++) cap += 100 + strlen(c[i][0]) + strlen(c[i][2]) + strlen(c[i][3]);
+    char *s = malloc(cap);
+    size_t n = (size_t)snprintf(s, cap, "{\"id\":\"%s\",\"caller\":\"claude\",\"command\":\"notes.apply\",\"summary\":\"\","
+                                "\"details\":\"{\\\"folder\\\":\\\"notes\\\"}\",%s\"changes\":[", id, extra);
+    for (size_t i = 0; i < count; i++)
+        n += (size_t)snprintf(s + n, cap - n, "%s{\"path\":\"%s\",\"kind\":\"%s\",\"old\":\"%s\",\"new\":\"%s\"}",
+                              i ? "," : "", c[i][0], c[i][1], c[i][2], c[i][3]);
+    snprintf(s + n, cap - n, "]}");
+    return s;
+}
+
+#define PREVIEW "\"preview\":true,"
+static const char *const one_edit[1][4] = {{"groceries.md", "edit",
+    "# Groceries\\n\\nMilk\\nEggs\\nBread\\nCoffee\\n\\nFor Saturday: flowers.",
+    "# Groceries\\n\\nOat milk\\nEggs\\nBread\\nCoffee\\nOlive oil\\n\\nFor Saturday: flowers."}};
+static const char *const create_edit[2][4] = {
+    {"ideas.md", "edit", "# Ideas\\n\\n- Search that looks inside notes", "# Ideas\\n\\n- Search that looks inside notes\\n- See the trip plan"},
+    {"travel/Trip plan.md", "create", "", "# Trip plan\\n\\nTrain on Friday at 09:12.\\nThe hotel is booked for two nights.\\n"}};
+static const char *const three_deletes[3][4] = {
+    {"meeting-notes.md", "delete", "# Meeting notes\\n\\nShip the beta on Monday.\\nAsk Sam about the logo.", ""},
+    {"reading.md", "delete", "# Reading list\\n\\n- The Design of Everyday Things", ""},
+    {"archive/2025/old ideas.md", "delete", "# Old ideas\\n\\nA pocket-sized sundial.", ""}};
+
+/* 400 lines with two changes far apart */
+static char *long_request(const char *id) {
+    static char old[20000], new_[20000];
+    size_t a = 0, b = 0;
+    for (int i = 1; i <= 400; i++) {
+        a += (size_t)snprintf(old + a, sizeof old - a, "Entry %d: watered the plants.\\n", i);
+        b += (size_t)snprintf(new_ + b, sizeof new_ - b, i == 40 || i == 310 ? "Entry %d: repotted the fern.\\n" : "Entry %d: watered the plants.\\n", i);
+    }
+    const char *const c[1][4] = {{"journal/garden.md", "edit", old, new_}};
+    return request_of(id, PREVIEW, c, 1);
+}
+
+static void denied(const char *id) {
+    press(deny_button(), VK_SPACE);
+    CHECK(answered(id, false), id);
+}
+
+/* The diff, folding, "source", several files and very long content. */
+static void test_content(void) {
+    static const char *const one[1][4] = {{"a.md", "delete", "x", ""}};
+    const struct { const char *source; bool page; } sources[] = {
+        {"\"source\":\"page\",", true}, {"\"source\":\"agent\",", false},
+        {"\"source\":\"PAGE\",", false}, {"", false}};
+    for (int i = 0; i < 4; i++) {
+        char extra[100];
+        snprintf(extra, sizeof extra, PREVIEW "%s", sources[i].source);
+        char *r = request_of("source", extra, one, 1);
+        CHECK(ask(r) == 0, "ask with a source");
+        CHECK(!strcmp(view.sentence, sources[i].page ? "This app is asking to delete 1 note" : "claude wants to delete 1 note"), "the sentence follows the source");
+        CHECK((strstr(view.text, "Sent by the app") != NULL) == sources[i].page, "the sent block names the source");
+        CHECK(!strcmp(view.action, "Delete note"), "the button names the action");
+        denied("source");
+        free(r);
+    }
+    CHECK(ask("{\"id\":\"x\",\"caller\":\"a\",\"command\":\"b\",\"summary\":\"c\",\"details\":\"d\",\"preview\":true,\"changes\":[],\"source\":1}") == EINVAL,
+          "a source that is not text: EINVAL");
+
+    char *r = long_request("fold");
+    CHECK(ask(r) == 0, "a long diff");
+    size_t before = rows(), fold = find_row("Show 36 unchanged lines");
+    CHECK(fold != (size_t)-1 && find_row("Show 263 unchanged lines") != (size_t)-1 &&
+          find_row("Show 87 unchanged lines") != (size_t)-1, "long unchanged parts are folded and counted");
+    CHECK(find_row("Removed, line 310:") != (size_t)-1 && find_row("Added, line 310: Entry 310: repotted") != (size_t)-1, "both changes are shown");
+    vwt_pump(100);
+    HWND more = GetDlgItem(view.hwnd, 105);
+    CHECK((GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE) && GetWindowTextLengthW(more) > 0, "what is below is announced");
+    for (int i = 0; i < 10 && (GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE); i++) {
+        SendMessageW(view.hwnd, WM_COMMAND, MAKEWPARAM(105, BN_CLICKED), (LPARAM)more);
+        vwt_pump(50);
+    }
+    CHECK(!(GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE) && !vessel_win_pending(), "it leads to the end, and then goes");
+    HWND list = GetDlgItem(view.hwnd, 102);
+    LVITEMW focus = {.state = LVIS_FOCUSED | LVIS_SELECTED, .stateMask = LVIS_FOCUSED | LVIS_SELECTED};
+    SendMessageW(list, LVM_SETITEMSTATE, fold, (LPARAM)&focus);
+    press(list, VK_SPACE);
+    vwt_pump(100);
+    CHECK(rows() == before + 35 && find_row("Line 1: Entry 1:") != (size_t)-1, "Space opens a fold");
+    CHECK(IsWindow(view.hwnd) && !vessel_win_pending(), "opening a fold answers nothing");
+    press(list, VK_RETURN);
+    CHECK(answered("fold", false), "Enter in the list denies");
+    free(r);
+
+    r = request_of("files", PREVIEW, three_deletes, 3);
+    CHECK(ask(r) == 0, "three deletions");
+    CHECK(!strcmp(view.sentence, "claude wants to delete 3 notes") && !strcmp(view.action, "Delete 3 notes"), "three deletions are named");
+    CHECK(find_row("Delete: meeting-notes.md") != (size_t)-1 && find_row("Delete: archive/2025/old ideas.md") != (size_t)-1, "each file is headed Delete");
+    char where[100];
+    vwt_pump(100);
+    utf8_of(GetDlgItem(view.hwnd, 108), where, sizeof where);
+    CHECK(strstr(where, "File 1 of 3") == where, "it says how many files there are");
+    SendMessageW(view.hwnd, WM_COMMAND, MAKEWPARAM(107, BN_CLICKED), (LPARAM)GetDlgItem(view.hwnd, 107));
+    utf8_of(GetDlgItem(view.hwnd, 108), where, sizeof where);
+    CHECK(strstr(where, "File 2 of 3") == where, "Next steps to the second file");
+    denied("files");
+    free(r);
+
+    static const char *const move[2][4] = {{"a.md", "rename_from", "same", ""}, {"b.md", "rename_to", "", "same"}};
+    r = request_of("move", PREVIEW, move, 2);
+    CHECK(ask(r) == 0, "a move");
+    CHECK(!strcmp(view.sentence, "claude wants to rename 1 note") && find_row("Rename: a.md") == 0 && find_row("to: b.md") == 1, "a move is one rename with both paths");
+    denied("move");
+    free(r);
+
+    /* 15 MiB: a million short lines and one very long one */
+    size_t lines = 1000000, wide = 9 * 1024 * 1024;
+    char *huge = malloc(lines * 3 + wide + 8000);
+    int n = snprintf(huge, 500, "{\"id\":\"huge\",\"caller\":\"a\",\"command\":\"b\",\"summary\":\"\",\"details\":\"\",\"preview\":true,\"changes\":[{\"path\":\"");
+    char *p = huge + n;
+    memset(p, 'd', 4000), p += 4000; /* a very long path */
+    p += sprintf(p, "/end.md\",\"kind\":\"edit\",\"old\":\"\",\"new\":\"");
+    for (size_t i = 0; i < lines; i++) memcpy(p, "q\\n", 3), p += 3;
+    memset(p, 'w', wide), p += wide;
+    strcpy(p, "\"}]}");
+    ULONGLONG start = GetTickCount64();
+    CHECK(ask(huge) == 0, "15 MiB is accepted");
+    ULONGLONG took = GetTickCount64() - start;
+    LOG("  15 MiB, %zu rows, shown in %llu ms", rows(), took);
+    CHECK(took < 5000 && rows() > lines + wide / 100, "it is shown soon, and all of it is there");
+    CHECK(strstr(row_text(0), "Edit: dddd") == row_text(0), "the long path wraps instead of being cut");
+    start = GetTickCount64();
+    HWND big_list = GetDlgItem(view.hwnd, 102);
+    SendMessageW(big_list, LVM_ENSUREVISIBLE, rows() - 1, FALSE);
+    SetWindowPos(view.hwnd, NULL, 0, 0, 900, 700, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    vwt_pump(100);
+    LOG("  scrolled to the end and resized in %llu ms", GetTickCount64() - start);
+    CHECK(GetTickCount64() - start < 5000, "scrolling and resizing stay quick");
+    denied("huge");
+    free(huge);
+}
+
+/* One picture of each state, light and dark, at 100 and 200 percent. */
+static void pictures(void) {
+    const struct { const char *name; char *request; const char *id; } states[] = {
+        {"one-edit", request_of("s", PREVIEW, one_edit, 1), "s"},
+        {"create-and-edit", request_of("s", PREVIEW, create_edit, 2), "s"},
+        {"delete-three", request_of("s", PREVIEW, three_deletes, 3), "s"},
+        {"no-preview", request_of("s", "\"preview\":false,", NULL, 0), "s"},
+        {"hostile", hostile_request(), "hostile"},
+        {"long-diff", long_request("s"), "s"},
+    };
+    const char *themes[] = {"light", "dark", "contrast"};
+    for (int i = 0; i < 6; i++) {
+        for (int theme = 0; theme < 3; theme++)
+            for (int scale = 100; scale <= 200; scale += 50) {
+                if (theme == 2 && (scale != 100 || i != 2)) continue;
+                if (scale == 150 && (theme || i != 1)) continue;
+                vwt_theme = theme + 1;
+                if (ask(states[i].request)) { CHECK(false, "picture ask"); continue; }
+                HWND d = view.hwnd;
+                RECT w;
+                GetWindowRect(d, &w);
+                int dpi = 96 * scale / 100, now = (int)GetDpiForWindow(d);
+                /* the size the window would have chosen at that scale */
+                RECT to = {0, 0, MulDiv(w.right - w.left, dpi, now), MulDiv(w.bottom - w.top, dpi, now)};
+                SendMessageW(d, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&to);
+                vwt_pump(100);
+                char name[100];
+                snprintf(name, sizeof name, "%s-%s-%d.bmp", states[i].name, themes[theme], scale);
+                if (i == 0) { /* as it first appears: Approve not ready */
+                    CHECK(!IsWindowEnabled(approve_button()), "Approve is still off in the first moment");
+                    char early[100];
+                    snprintf(early, sizeof early, "disabled-%s-%d.bmp", themes[theme], scale);
+                    save_window(d, early);
+                }
+                vwt_pump(800);
+                save_window(d, name);
+                press(deny_button(), VK_SPACE);
+                CHECK(answered(states[i].id, false), name);
+            }
+        free(states[i].request);
+    }
+    /* right-to-left names, paths and lines: nothing moves into the gutter */
+    vwt_theme = 1;
+    static const char *const rtl[1][4] = {{"\xd7\x90\xd7\x91\xd7\x92/\xd7\x93\xd7\x94\xd7\x95.md", "edit",
+        "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d 123\\nplain",
+        "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 (abc) 45.\\nplain\\n+ \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d - 9"}};
+    char *right = request_of("s", PREVIEW, rtl, 1);
+    CHECK(!ask(right), "right-to-left text shown");
+    CHECK(find_row("Edit: \xd7\x90\xd7\x91\xd7\x92/") == 0 && find_row("Removed, line 1: \xd7\xa9") != (size_t)-1, "and kept in its own order");
+    vwt_pump(800);
+    save_window(view.hwnd, "right-to-left-light-100.bmp");
+    press(deny_button(), VK_SPACE);
+    CHECK(answered("s", false), "right-to-left denied");
+    free(right);
+
+    /* as small as it goes */
+    vwt_theme = 1;
+    char *r = request_of("s", PREVIEW, three_deletes, 3);
+    if (!ask(r)) {
+        SetWindowPos(view.hwnd, NULL, 0, 0, 100, 100, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT w;
+        GetWindowRect(view.hwnd, &w);
+        CHECK(w.right - w.left >= 600 && w.bottom - w.top >= 400, "there is a smallest size");
+        vwt_pump(800);
+        save_window(view.hwnd, "minimum-size-light.bmp");
+        press(deny_button(), VK_SPACE);
+        CHECK(answered("s", false), "smallest window denied");
+    }
+    free(r);
+    vwt_theme = 0;
+    CHECK(!seen_visible, "taking the pictures never marked a window visible");
+}
+
 static void test_approval(void) {
     vwt_on_dialog = on_dialog;
     wait_answer(); /* drain page events */
@@ -325,8 +589,14 @@ static void test_approval(void) {
     CHECK(view.default_is_deny, "default button is Deny");
     CHECK(!view.visible, "test approval window is not visible");
     CHECK(GetWindow(d, GW_OWNER) == NULL && IsWindowEnabled(vwt_window()), "not modal: its own top-level window");
-    CHECK(strstr(view.text, "Change 1 of 2: will be EDITED\r\nPath: todo.md\r\nOld:\r\n| buy milk\r\n| call Sam\r\nNew:\r\n| buy oat milk"), "edit is listed with old and new text");
-    CHECK(strstr(view.text, "Change 2 of 2: will be CREATED\r\nPath: ideas/new.md\r\nNew:\r\n| # Ideas"), "create is listed");
+    CHECK(strstr(view.text, "Edit: todo.md\nRemoved, line 1: buy milk\nAdded, line 1: buy oat milk\nLine 2: call Sam"), "edit is shown as a line diff");
+    CHECK(strstr(view.text, "New: ideas/new.md\nAdded, line 1: # Ideas"), "create is listed");
+    CHECK(strstr(view.text, "Sent by the agent") > strstr(view.text, "# Ideas") &&
+          strstr(view.text, "Command: notes.save") && strstr(view.text, "Arguments: {\"path\":\"todo.md\"}"),
+          "the command and arguments come last, marked as sent");
+    CHECK(!strcmp(view.sentence, "claude wants to change 1 note and create 1 note"), "one sentence says who and what");
+    CHECK(!strcmp(view.note, "Vessel recorded these changes. Approving applies exactly these."), "Vessel vouches for its own record");
+    CHECK(!strcmp(view.action, "Approve"), "a mixed change is just Approve");
 
     /* the page keeps working, and nothing it says is an answer */
     seen_count = page_messages = 0;
@@ -438,13 +708,15 @@ static void test_approval(void) {
     char *h = hostile_request();
     shot_name = "approval-hostile.bmp";
     CHECK(ask(h) == 0, "hostile request shown");
-    CHECK(strstr(view.text, "notes.delete<U+202E>txt.daer") != NULL, "bidi override shown as <U+202E>");
+    CHECK(strstr(view.text, "Command: notes.delete<U+202E>txt.daer") != NULL, "bidi override shown as <U+202E>");
     CHECK(strstr(view.text, "<U+200B>") && strstr(view.text, "<U+001B>"), "zero width and escape shown");
-    CHECK(strstr(view.text, "helpful-agent<U+000A>Caller:") != NULL, "caller cannot add a line");
-    CHECK(strstr(view.text, "\r\n| Command: notes.read") != NULL, "fake heading is marked as agent text");
-    CHECK(strstr(view.text, "Path: a<U+202E>gpj.exe") != NULL, "bidi override in a path is shown");
-    CHECK(strstr(view.text, "| keep<U+200B> me\r\n| Change 2 of 2: nothing") != NULL, "file text cannot fake a change");
-    CHECK(strstr(view.text, "LAST LINE delete everything") != NULL, "long content is complete");
+    CHECK(strstr(view.text, "Caller: helpful-agent<U+000A>Caller:") != NULL, "caller cannot add a line");
+    CHECK(strstr(view.sentence, "\xe2\x80\x9chelpful-agent<U+000A>") == view.sentence &&
+          strstr(view.sentence, "wants to run a command"), "a strange name is quoted and cleaned in the sentence");
+    CHECK(strstr(view.text, "Delete: a<U+202E>gpj.exe") != NULL, "bidi override in a path is shown");
+    CHECK(strstr(view.text, "Removed, line 1: keep<U+200B> me\nRemoved, line 2: Change 2 of 2: nothing") != NULL, "file text cannot fake a change");
+    CHECK(strstr(view.text, "Removed, line 3: LAST LINE delete everything") != NULL, "long content is complete");
+    CHECK(strstr(view.note, "No preview. Vessel can") == view.note && !strcmp(view.action, "Run without preview"), "no preview is said plainly");
     press(deny_button(), VK_SPACE);
     CHECK(answered("hostile", false), "hostile request denied");
     free(h);
@@ -469,9 +741,16 @@ static void test_approval(void) {
     start = GetTickCount64();
     CHECK(ask(large) == 0, "a 1 MiB change is accepted");
     LOG("  1 MiB change shown in %llu ms", GetTickCount64() - start);
-    CHECK(GetWindowTextLengthW(GetDlgItem(view.hwnd, 102)) > (int)big, "and is all in the box");
+    size_t zs = 0, line_rows = rows();
+    for (size_t i = 0; i < line_rows; i++)
+        for (const char *z = row_text(i); *z; z++) zs += *z == 'z';
+    CHECK(zs == big, "and is all there, wrapped");
     CHECK(cancel("large") == 0, "cancel it");
     free(large);
+
+    test_content();
+
+    pictures();
 
     CHECK(ask_id("m1") == 0 && ask_id("m2") == 0, "two waiting when the app window closes");
     PostMessageW(vwt_window(), WM_CLOSE, 0, 0);
@@ -483,18 +762,18 @@ static void test_no_window(void) {
     int32_t kind = 0;
     auto_deny = true;
     CHECK(ask_id("solo") == 0, "ask with no app window");
-    int64_t n = vessel_win_next(buf, cap, &kind);
+    int64_t n = vessel_win_next(buf, cap, &kind, -1);
     if (n < 0 && errno == ERANGE) {
         buf = realloc(buf, cap = (size_t)vessel_win_pending());
-        n = vessel_win_next(buf, cap, &kind);
+        n = vessel_win_next(buf, cap, &kind, -1);
     }
     CHECK(n > 0 && kind == VESSEL_WIN_ANSWER, "next delivers the answer without an app window");
-    CHECK(vessel_win_next(buf, cap, &kind) == -1 && errno == EBADF, "then EBADF");
+    CHECK(vessel_win_next(buf, cap, &kind, -1) == -1 && errno == EBADF, "then EBADF");
     auto_deny = false;
     CHECK(ask_id("dropped") == 0, "ask");
     HWND d = view.hwnd;
     vessel_win_close();
-    CHECK(!IsWindow(d) && vessel_win_next(buf, cap, &kind) == -1 && errno == EBADF, "close drops it: no window, no answer");
+    CHECK(!IsWindow(d) && vessel_win_next(buf, cap, &kind, -1) == -1 && errno == EBADF, "close drops it: no window, no answer");
     vwt_on_dialog = NULL;
 }
 
@@ -511,7 +790,7 @@ int wmain(int argc, wchar_t **argv) {
     buf = malloc(cap);
     int32_t kind;
 
-    CHECK(vessel_win_next(buf, cap, &kind) == -1 && errno == EBADF, "next before open: EBADF");
+    CHECK(vessel_win_next(buf, cap, &kind, -1) == -1 && errno == EBADF, "next before open: EBADF");
     CHECK(vessel_win_send((const uint8_t *)"x", 1) == -1 && errno == EBADF, "send before open: EBADF");
     CHECK(vessel_win_open((const uint8_t *)"{}", 2) == -1 && errno == EINVAL, "empty config: EINVAL");
     CHECK(open_app(L"C:\\no\\such\\dir", argv[2], NULL, false) == -1 && errno == ENOENT, "missing web_dir: ENOENT");
@@ -584,14 +863,28 @@ int wmain(int argc, wchar_t **argv) {
         if (!step(&kind)) break;
     CHECK(ready_count == ready_before + 1, "ready again after a reload");
 
+    /* the timeout, with whatever the page still had to say read first */
+    while (vessel_win_next(buf, cap, &kind, 200) > 0 || kind != VESSEL_WIN_TIMEOUT) {}
+    ULONGLONG since = GetTickCount64();
+    CHECK(vessel_win_next(buf, cap, &kind, 0) == 0 && kind == VESSEL_WIN_TIMEOUT &&
+              GetTickCount64() - since < 100, "timeout 0 returns at once with kind 0");
+    since = GetTickCount64();
+    kind = -1;
+    CHECK(vessel_win_next(buf, cap, &kind, 250) == 0 && kind == VESSEL_WIN_TIMEOUT &&
+              GetTickCount64() - since >= 230 && GetTickCount64() - since < 2000,
+          "timeout 250 ms runs out with kind 0");
+
     test_approval();
-    bool closed = false;
+    bool closed = false, closing = false;
+    since = GetTickCount64();
     for (int i = 0; i < 50 && !closed; i++) {
         if (!step(&kind)) break;
+        closing |= kind == VESSEL_WIN_CLOSING;
         closed = kind == VESSEL_WIN_CLOSED;
     }
-    CHECK(closed, "closing the window gives CLOSED");
-    CHECK(vessel_win_next(buf, cap, &kind) == -1 && errno == EBADF, "next after CLOSED: EBADF");
+    CHECK(closing, "closing the window gives CLOSING first");
+    CHECK(closed && GetTickCount64() - since < 3000, "closing the window gives CLOSED");
+    CHECK(vessel_win_next(buf, cap, &kind, -1) == -1 && errno == EBADF, "next after CLOSED: EBADF");
     CHECK(vessel_win_send((const uint8_t *)"x", 1) == -1 && errno == EBADF, "send after CLOSED: EBADF");
     vessel_win_close();
     CHECK(open_app(argv[1], argv[2], dev, false) == 0, "open again after close");

@@ -1,0 +1,7 @@
+/// The notes app's commands. No capabilities and no FFI: they can only use Vessel's file services.
+Package {
+    name: "notes_commands"
+    src: "."
+    caps: []
+    deps: [Dep { name: "vessel" }]
+}

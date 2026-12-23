@@ -17,12 +17,17 @@
 #define APP_ORIGIN "https://app.vessel.example"
 #define APP_HOST L"app.vessel.example"
 #define WM_OPEN_EXTERNAL (WM_APP + 1)
+#define CLOSE_TIMER 1
+#define MENU_UNDO 0x0010 /* a system menu id: below 0xF000, low four bits zero */
+#define CLOSE_GRACE_MS 500 /* for the page to save what it still holds */
 
 static struct {
     bool open;       /* between open and close */
     bool closed;     /* the window is gone */
     bool content;    /* a document of the app is loaded */
     bool devtools, dev, com;
+    bool closing, closing_unread; /* the owner closed the window; the page has a moment */
+    bool undo_asked;
     int failed;      /* errno of a fatal WebView2 failure */
     unsigned gen;    /* callbacks from an earlier open are ignored */
     DWORD thread;
@@ -150,6 +155,18 @@ static void fit(void) {
     if (g.controller && GetClientRect(g.hwnd, &r)) ICoreWebView2Controller_put_Bounds(g.controller, r);
 }
 
+/* The page gets a short time to save: it is told, and the window stays, hidden. A second
+ * close, or a page that never loaded, closes at once. */
+static bool begin_close(HWND hwnd) {
+    if (g.closing || !g.content || !g.web || g.failed) return false;
+    if (!SetTimer(hwnd, CLOSE_TIMER, CLOSE_GRACE_MS, NULL)) return false;
+    g.closing = g.closing_unread = true;
+    va_deny_all(); /* the app is going away: nothing gets approved */
+    ICoreWebView2_PostWebMessageAsString(g.web, L"{\"v\":1,\"event\":\"vessel.closing\",\"data\":null}");
+    ShowWindow(hwnd, SW_HIDE);
+    return true;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (hwnd == g.hwnd) switch (msg) {
     case WM_SIZE:
@@ -185,6 +202,21 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         free(url);
         return 0;
     }
+    case WM_SYSCOMMAND: /* the title bar's menu: the page and agents can't reach it */
+        if ((wp & 0xFFF0) == MENU_UNDO) {
+            g.undo_asked = true;
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (begin_close(hwnd)) return 0;
+        break;
+    case WM_TIMER:
+        if (wp == CLOSE_TIMER) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         window_gone();
         return 0;
@@ -524,6 +556,10 @@ static bool make_window(const wchar_t *title, int width, int height) {
                                 CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL, NULL, module, NULL);
     if (!hwnd) return false;
     g.hwnd = hwnd;
+    HMENU menu = GetSystemMenu(hwnd, FALSE);
+    if (!menu || !AppendMenuW(menu, MF_SEPARATOR, 0, NULL) ||
+        !AppendMenuW(menu, MF_STRING, MENU_UNDO, L"Undo last agent change"))
+        return false;
     /* width and height are the page area in 96-DPI units */
     UINT dpi = GetDpiForWindow(hwnd);
     RECT r = {0, 0, MulDiv(width, (int)dpi, 96), MulDiv(height, (int)dpi, 96)};
@@ -604,6 +640,17 @@ int32_t vessel_win_open(const uint8_t *config, size_t len) {
         SetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", NULL);
         SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", NULL);
     }
+#ifdef VESSEL_TEST_HIDDEN
+    {
+        wchar_t port[8], args[64];
+        DWORD n = GetEnvironmentVariableW(L"VESSEL_TEST_DEBUG_PORT", port, 8);
+        if (n && n < 8) {
+            _snwprintf(args, 64, L"--remote-debugging-port=%ls", port);
+            args[63] = 0;
+            SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+        }
+    }
+#endif
     err = EIO;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -654,9 +701,11 @@ static void dispatch(MSG *msg) {
     DispatchMessageW(msg);
 }
 
-int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind) {
+int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind, int64_t timeout_ms) {
     if (!waitable()) return -1;
     if (!kind || (!out && cap)) { errno = EINVAL; return -1; }
+    ULONGLONG start = GetTickCount64();
+    int after = 0; /* messages handled since the time ran out, so a flood can't hold us */
     for (;;) {
         /* answers come only from the approval window, never from the page's queue */
         const char *answer = va_peek();
@@ -669,6 +718,16 @@ int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind) {
             return (int64_t)len;
         }
         if (g.failed) { errno = g.failed; return -1; }
+        if (g.closing_unread) {
+            g.closing_unread = false;
+            *kind = VESSEL_WIN_CLOSING;
+            return 0;
+        }
+        if (g.undo_asked) {
+            g.undo_asked = false;
+            *kind = VESSEL_WIN_UNDO;
+            return 0;
+        }
         const vq_event *e = vq_peek(&g.queue);
         if (e) {
             if (e->len > cap) { errno = ERANGE; return -1; }
@@ -679,16 +738,32 @@ int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind) {
             return n;
         }
         if ((!g.open || g.closed) && !va_active()) { errno = EBADF; return -1; }
+        ULONGLONG waited = GetTickCount64() - start;
+        bool over = timeout_ms >= 0 && waited >= (ULONGLONG)timeout_ms;
         MSG msg;
-        BOOL got = GetMessageW(&msg, NULL, 0, 0);
-        if (got < 0) { errno = EIO; return -1; }
-        if (!got) { /* someone posted WM_QUIT */
-            HWND hwnd = g.hwnd;
-            if (hwnd) DestroyWindow(hwnd);
-            va_deny_all();
+        if ((!over || after++ < 64) && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { /* someone posted it */
+                HWND hwnd = g.hwnd;
+                if (hwnd) DestroyWindow(hwnd);
+                va_deny_all();
+            } else {
+                dispatch(&msg);
+            }
             continue;
         }
-        dispatch(&msg);
+        if (over) {
+            *kind = VESSEL_WIN_TIMEOUT;
+            return 0;
+        }
+        DWORD wait = INFINITE;
+        if (timeout_ms >= 0) {
+            ULONGLONG left = (ULONGLONG)timeout_ms - waited;
+            wait = left < INFINITE ? (DWORD)left : INFINITE - 1;
+        }
+        if (MsgWaitForMultipleObjectsEx(0, NULL, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+            errno = EIO;
+            return -1;
+        }
     }
 }
 
@@ -723,6 +798,59 @@ void vessel_win_close(void) {
     if (!vw_thread_ok() || !va_thread_ok()) return;
     va_clear();
     if (g.open) reset();
+}
+
+int32_t vessel_win_tell(const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len) {
+    if (!title || !text || title_len > 1024 || text_len > VC_MAX_CONFIG || memchr(title, 0, title_len) ||
+        memchr(text, 0, text_len)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char *t = malloc(title_len + 1), *b = malloc(text_len + 1);
+    wchar_t *wt = NULL, *wb = NULL;
+    if (t && b) {
+        memcpy(t, title, title_len);
+        t[title_len] = 0;
+        memcpy(b, text, text_len);
+        b[text_len] = 0;
+        wt = vw_wide(t);
+        wb = vw_wide(b);
+    }
+    bool ok = wt && wb;
+    if (ok) {
+#ifdef VESSEL_TEST_HIDDEN
+        fprintf(stderr, "TOLD %s: %s\n", t, b); /* a message box would be a real window */
+        fflush(stderr);
+#else
+        ok = MessageBoxW(NULL, wb, wt, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) != 0;
+#endif
+    }
+    free(t);
+    free(b);
+    free(wt);
+    free(wb);
+    if (ok) return 0;
+    errno = EINVAL;
+    return -1;
+}
+
+int64_t vessel_win_exe_folder(uint8_t *out, size_t cap) {
+    wchar_t path[2048];
+    DWORD n = GetModuleFileNameW(NULL, path, 2048);
+    if (!n || n >= 2048) { errno = EIO; return -1; }
+    wchar_t *cut = wcsrchr(path, L'\\');
+    if (cut) *cut = 0;
+    char *utf8 = narrow(path, 2048);
+    if (!utf8) { errno = EILSEQ; return -1; }
+    size_t len = strlen(utf8);
+    if (len > cap) {
+        free(utf8);
+        errno = ERANGE;
+        return -1;
+    }
+    memcpy(out, utf8, len);
+    free(utf8);
+    return (int64_t)len;
 }
 
 #ifdef VESSEL_TEST_HIDDEN

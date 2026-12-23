@@ -11,20 +11,30 @@
 extern "C" {
 #endif
 
+#define VESSEL_WIN_TIMEOUT 0 /* nothing happened in time; 0 bytes */
 #define VESSEL_WIN_MESSAGE 1 /* a string from the page */
 #define VESSEL_WIN_CLOSED 2  /* the window was closed; 0 bytes */
 #define VESSEL_WIN_READY 3   /* the page finished loading (again after a reload); 0 bytes */
 #define VESSEL_WIN_ANSWER 4  /* {"id":"...","approved":true|false}, from the approval window */
+/* The owner closed the window; 0 bytes. Waiting approvals are denied, the window is hidden and
+ * the page is sent {"v":1,"event":"vessel.closing","data":null}. Its messages still arrive for
+ * a moment (500 ms), then CLOSED follows. A second close, or no loaded page, goes straight to
+ * CLOSED. */
+#define VESSEL_WIN_CLOSING 5
+/* The owner chose "Undo last agent change" in the title bar's menu; 0 bytes. */
+#define VESSEL_WIN_UNDO 6
 
 /* config: {"title","width","height","web_dir","dev_url"?,"data_dir","devtools":bool}.
  * Returns 0, or -1: EINVAL, ENOENT (web_dir), EBUSY (already open), ENOSYS (no WebView2), EIO. */
 int32_t vessel_win_open(const uint8_t *config, size_t len);
 
-/* Blocks until an event. Returns its byte count (0 for CLOSED and READY), or -1:
+/* Waits for an event for at most timeout_ms milliseconds; 0 looks at what is there now and a
+ * negative value waits for ever. When the time runs out, returns 0 with *kind TIMEOUT.
+ * Returns the event's byte count (0 for TIMEOUT, CLOSING, UNDO, CLOSED and READY), or -1:
  * ERANGE (cap too small, the event stays queued), EBADF (not open or already closed),
  * EIO (WebView2 failed), EPERM (wrong thread), EINVAL. With no window open or after CLOSED
  * it still delivers approval answers, and is EBADF only when none can come. */
-int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind);
+int64_t vessel_win_next(uint8_t *out, size_t cap, int32_t *kind, int64_t timeout_ms);
 
 /* Byte size of the next queued event, or 0 (also 0 for CLOSED and READY). Never blocks. */
 int64_t vessel_win_pending(void);
@@ -49,6 +59,13 @@ int32_t vessel_win_ask_cancel(const uint8_t *id, size_t len);
 
 /* Closes the app window and any approval windows. No more events. */
 void vessel_win_close(void);
+
+/* A plain native message with an OK button, for what the owner has to know outside the app's
+ * window. Returns when it is dismissed: 0, or -1 (EINVAL). Test builds print it instead. */
+int32_t vessel_win_tell(const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len);
+
+/* The folder of the running program as UTF-8. Returns its byte count, or -1: ERANGE, EIO. */
+int64_t vessel_win_exe_folder(uint8_t *out, size_t cap);
 
 #ifdef __cplusplus
 }

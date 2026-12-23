@@ -1,0 +1,131 @@
+// A note is a `.md` file directly in the notes folder, so whatever an agent writes is in the list.
+namespace notes
+
+@derive(std.Json)
+pub struct NoteInfo {
+    pub path: str
+    pub title: str
+    /// Milliseconds since 1970. 0 in the reply of a save, which isn't on disk yet.
+    pub modified_ms: i64
+}
+
+@derive(std.Json)
+pub struct Note {
+    pub path: str
+    pub body: str
+    /// What `base_hash` takes.
+    pub hash: str
+}
+
+@derive(std.Json)
+pub struct Saved {
+    pub path: str
+    pub title: str
+    pub modified_ms: i64
+    pub hash: str
+}
+
+priv const MAX_TITLE: u64 = 200
+
+priv fn is_note_name(path: str) -> bool {
+    path.len() > 3 && !path.contains("/") && !path.contains("\\")
+        && path.is_char_boundary(path.len() - 3)
+        && std.text.eq_fold(path[path.len() - 3..path.len()].clone(), ".md")
+}
+
+priv fn check_name(path: str) fails { vessel.FileError } {
+    if !is_note_name(path) {
+        fail vessel.FileError { code: .BadArgs, message: "a note is a .md file name without folders" }
+    }
+}
+
+/// The first line that says something, without its heading marks, or the file's name.
+priv fn title_of(path: str, body: str) -> str {
+    for line in body.lines() {
+        let at: u64 = 0
+        let text: str = line.trim().clone()
+        while at < text.len() && text.byte(at) == '#' { at += 1 }
+        let title: str = text[at..text.len()].trim().clone()
+        if title.is_empty() { continue }
+        if title.len() <= MAX_TITLE { return title }
+        return title[0..title.floor_char_boundary(MAX_TITLE)].clone()
+    }
+    path[0..path.len() - 3].clone()
+}
+
+priv fn millis(path: str) -> i64 needs { vessel.ReadFiles } fails { vessel.FileError } {
+    vessel.ReadFiles.info(path)?.modified_ns / 1_000_000
+}
+
+/// Fails unless the file is still the one whose hash is `base_hash`.
+priv fn unchanged(path: str, base_hash: str) needs { vessel.ReadFiles } fails { vessel.FileError } {
+    if !vessel.ReadFiles.exists(path)? {
+        fail vessel.FileError { code: .NotFound, message: "$path does not exist" }
+    }
+    if vessel.ReadFiles.hash(path)? != base_hash {
+        fail vessel.FileError { code: .Stale, message: "$path changed since it was read" }
+    }
+}
+
+/// Every note, with its title.
+@derive(vessel.Command)
+pub fn list() -> Vec<NoteInfo> needs { vessel.ReadFiles } fails { vessel.FileError } {
+    let out: Vec<NoteInfo> = []
+    for entry in vessel.ReadFiles.list(".")? {
+        if entry.is_dir || !is_note_name(entry.name) { continue }
+        // A file that isn't text is still listed; reading it says why it can't be shown.
+        let body: str = (try vessel.read_text(entry.name)).ok() ?? ""
+        out.push(NoteInfo {
+            path: entry.name.clone(),
+            title: title_of(entry.name, body),
+            modified_ms: millis(entry.name)?,
+        })
+    }
+    out
+}
+
+/// One note's text and hash.
+@derive(vessel.Command)
+pub fn read(path: str) -> Note needs { vessel.ReadFiles } fails { vessel.FileError } {
+    check_name(path)?
+    if !vessel.ReadFiles.exists(path)? {
+        fail vessel.FileError { code: .NotFound, message: "$path does not exist" }
+    }
+    // The hash is of this text. Hashing the file again could describe a newer version.
+    let body: str = vessel.read_text(path)?
+    let hash: str = vessel.hash_bytes(std.bytes.of_str(body).view_of())
+    Note { path: path.clone(), body: move body, hash: move hash }
+}
+
+/// Writes a note. `base_hash` is the hash last read, or null for a new note: a note that changed,
+/// or a new name that is taken, fails with `stale`.
+@derive(vessel.Command)
+pub fn save(path: str, body: str, base_hash: Option<str>) -> Saved
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    check_name(path)?
+    match base_hash {
+        .Some(hash) => unchanged(path, hash)?,
+        .None => {
+            if vessel.ReadFiles.exists(path)? {
+                fail vessel.FileError { code: .Stale, message: "$path already exists" }
+            }
+        }
+    }
+    vessel.write_text(path, body)?
+    Saved {
+        path: path.clone(),
+        title: title_of(path, body),
+        modified_ms: millis(path)?,
+        hash: vessel.hash_bytes(std.bytes.of_str(body).view_of()),
+    }
+}
+
+/// Deletes a note. `base_hash` is the hash last read.
+@derive(vessel.Command)
+pub fn delete(path: str, base_hash: str) -> bool
+    needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    check_name(path)?
+    unchanged(path, base_hash)?
+    vessel.WriteFiles.remove(path)?
+    true
+}

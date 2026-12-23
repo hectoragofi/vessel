@@ -11,10 +11,13 @@ pub const MAX_UNDO: u64 = 20
 /// Most bytes of old and new contents the undo list holds.
 pub const MAX_UNDO_BYTES: u64 = 2 * MAX_RECORDED
 
-/// One change as the owner sees it. Every string is safe to show as plain text.
+/// One change for the owner's approval window.
 pub struct ChangeView {
+    /// Safe to show as plain text.
     pub path: str
     pub kind: str
+    /// The text exactly as it is in the file. The window must make hidden characters visible, or
+    /// use [[vessel.visible]]: if they were replaced here, real ones would look like typed ones.
     pub old: str
     pub new: str
 }
@@ -25,6 +28,7 @@ pub struct ApprovalView {
     /// `ui`, or `agent:<name>`: the text below came from there.
     pub caller: str
     pub command: str
+    /// As sent. Hidden characters are still in it: see [[vessel.ChangeView]].
     pub args: str
     pub changes: Vec<ChangeView>
 }
@@ -83,6 +87,7 @@ pub struct Server {
     priv pending: Vec<Approval>
     priv done: Vec<Finished>
     priv undo_limit: u64 = MAX_UNDO_BYTES
+    priv approval_ns: u64 = APPROVAL_NS
     priv next: u64 = 1
     /// The descriptor holding the state folder's lock, once this copy has it.
     priv held: Option<i32> = .None
@@ -100,6 +105,12 @@ pub fn Server.state_folder(server: Server) -> str { server.state.clone() }
 /// Lowers how many bytes of history the undo list may hold.
 pub fn Server.limit_undo(mut server: Server, bytes: u64) {
     server.undo_limit = bytes
+}
+
+/// Shortens how long an approval can be answered. It can't be made longer than
+/// [[vessel.APPROVAL_NS]].
+pub fn Server.limit_approval(mut server: Server, ns: u64) {
+    if ns < server.approval_ns { server.approval_ns = ns }
 }
 
 /// Takes the state folder for this copy of the app, and keeps it until [[vessel.Server.close]] or
@@ -557,8 +568,8 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     response
 }
 
-priv fn is_expired(created: u64) -> bool needs { std.sys.Clock } {
-    std.sys.Clock.now() - created >= APPROVAL_NS
+priv fn is_expired(created: u64, limit: u64) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() - created >= limit
 }
 
 priv fn shown(e: Entry) -> str {
@@ -566,10 +577,15 @@ priv fn shown(e: Entry) -> str {
         .Absent => "",
         .Dir => "<folder>",
         .File(bytes) => {
+            let binary: str = "<binary, ${bytes.len()} bytes, ${hash_bytes(bytes.view_of())}>"
+            // A NUL is valid UTF-8, but no text file holds one.
+            for b in bytes {
+                if b == 0 { return binary }
+            }
             try {
-                visible(std.text.from_utf8(bytes)?)
+                std.text.from_utf8(bytes)?
             } catch {
-                std.Malformed { .. } => "<binary, ${bytes.len()} bytes, ${hash_bytes(bytes.view_of())}>",
+                std.Malformed { .. } => binary,
             }
         }
     }
@@ -589,7 +605,7 @@ priv fn view_of_approval(a: Approval) -> ApprovalView needs { Session } {
         id: a.id.clone(),
         caller: visible_line(a.caller.text()),
         command: visible_line(a.command),
-        args: visible(a.args),
+        args: a.args.clone(),
         changes: move changes,
     }
 }
@@ -623,7 +639,7 @@ priv fn take_pending(mut server: Server, id: str) -> Option<Approval> {
 pub fn Server.expire(mut server: Server) -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
     let old: Vec<str> = []
     for a in server.pending {
-        if is_expired(a.created) { old.push(a.id.clone()) }
+        if is_expired(a.created, server.approval_ns) { old.push(a.id.clone()) }
     }
     let out: Response = Response { messages: [] }
     for id in old {
@@ -640,7 +656,7 @@ pub fn Server.expire(mut server: Server) -> Response needs { std.sys.Fs, std.sys
 /// [[vessel.Server.answer]].
 pub fn Server.approval(server: Server, id: str) -> Option<ApprovalView> needs { std.sys.Clock, Session } {
     for a in server.pending {
-        if a.id == id && !is_expired(a.created) { return .Some(view_of_approval(a)) }
+        if a.id == id && !is_expired(a.created, server.approval_ns) { return .Some(view_of_approval(a)) }
     }
     .None
 }
@@ -650,7 +666,7 @@ pub fn Server.approval(server: Server, id: str) -> Option<ApprovalView> needs { 
 pub fn Server.answer(mut server: Server, id: str, yes: bool)
     -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
     let .Some(a) = take_pending(mut server, id) else { return Response { messages: [] } }
-    if is_expired(a.created) {
+    if is_expired(a.created, server.approval_ns) {
         return close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
     }
     if !yes { return close_approval(mut server, move a, .Denied, .Denied, "the owner said no") }

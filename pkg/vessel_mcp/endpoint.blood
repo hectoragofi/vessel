@@ -287,6 +287,9 @@ priv fn serve(mut endpoint: Endpoint, i: u64, mut server: vessel.Server, mut pol
     }
 }
 
+/// Connections open now. With none, the app can poll less often.
+pub fn Endpoint.connections(endpoint: Endpoint) -> u64 { endpoint.conns.len() }
+
 /// Takes new connections and answers what has arrived. Call it often: agents wait for it.
 pub fn Endpoint.poll(mut endpoint: Endpoint, mut server: vessel.Server)
     -> Polled needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {

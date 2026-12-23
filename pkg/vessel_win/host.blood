@@ -1,0 +1,167 @@
+// The safe side of the C window library. This package is the only one with FFI.
+namespace vessel_win
+
+/// The C library, `host/vessel_win.h`. An app's `main` provides it; nothing else calls it.
+pub extern service Native {
+    fn open(config: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_open";
+    fn next(mut out: [u8], mut kind: i32, timeout_ms: i64) -> i64 fails { std.os.Errno } = "vessel_win_next";
+    fn pending() -> i64 = "vessel_win_pending";
+    fn send(json: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_send";
+    fn ask(request: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_ask";
+    fn ask_cancel(id: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_ask_cancel";
+    fn close() = "vessel_win_close";
+    fn tell(title: [u8], text: [u8]) -> i32 fails { std.os.Errno } = "vessel_win_tell";
+    fn exe_folder(mut out: [u8]) -> i64 fails { std.os.Errno } = "vessel_win_exe_folder";
+}
+
+/// What happened in the window.
+pub enum Event {
+    /// Nothing, within the time given.
+    Idle
+    /// A string from the page.
+    Message { bytes: Vec<u8> }
+    /// The owner's decision in an approval window.
+    Answer { id: str, approved: bool }
+    /// The page finished loading.
+    Ready
+    /// The owner closed the window. The page still has a moment to send.
+    Closing
+    /// The owner chose "Undo last agent change" in the title bar's menu.
+    Undo
+    Closed
+}
+
+/// The window could not be opened or stopped working. `code` is the C library's errno.
+@derive(Copy)
+pub struct WindowError {
+    pub code: i32
+}
+
+/// The app window. `dev_url` is not offered: a released app only shows its own built page.
+@derive(std.Json)
+pub struct Window {
+    pub title: str
+    pub width: u64
+    pub height: u64
+    /// The built page.
+    pub web_dir: str
+    /// Where WebView2 keeps its profile.
+    pub data_dir: str
+    pub devtools: bool
+}
+
+priv const FIRST_BUFFER: u64 = 65_536
+
+/// Opens the one app window.
+pub fn open(window: Window) needs { Native } fails { WindowError } {
+    let config: str = std.json.encode(window)
+    try {
+        let _ = Native.open(std.bytes.of_str(config).view_of())?
+    } catch {
+        std.os.Errno { code } => fail WindowError { code },
+    }
+}
+
+/// Room for events, grown to the largest one seen.
+pub struct Events {
+    priv buffer: Vec<u8>
+}
+
+pub fn Events.new() -> Events { Events { buffer: std.Vec.filled(FIRST_BUFFER, 0) } }
+
+priv struct Decision {
+    priv id: str
+    priv approved: bool
+}
+
+priv fn decision(bytes: [u8]) -> Option<Decision> {
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(id_node) = root.get("id") else { return .None }
+    let .Some(id) = id_node.as_str() else { return .None }
+    let .Some(yes) = root.get("approved") else { return .None }
+    let .Some(approved) = yes.as_bool() else { return .None }
+    .Some(Decision { id: id.clone(), approved })
+}
+
+/// Waits for the next event for at most `timeout_ms`.
+pub fn Events.next(mut events: Events, timeout_ms: i64) -> Event needs { Native } fails { WindowError } {
+    let kind: i32 = 0
+    let got: i64 = 0
+    loop {
+        let room: u64 = events.buffer.len()
+        let failed: i32 = 0
+        try {
+            got = Native.next(mut events.buffer.items.slice_mut(0, room), mut kind, timeout_ms)?
+        } catch {
+            std.os.Errno { code } => failed = code,
+        }
+        if failed == 0 { break }
+        // An event that doesn't fit stays queued.
+        let want: i64 = Native.pending()
+        if want < 0 || want.to_u64() <= room { fail WindowError { code: failed } }
+        events.buffer = std.Vec.filled(want.to_u64(), 0)
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..got.to_u64() { bytes.push(events.buffer[i]) }
+    match kind {
+        1 => .Message { bytes },
+        2 => .Closed,
+        3 => .Ready,
+        4 => match decision(bytes.view_of()) {
+            .Some(d) => .Answer { id: d.id.clone(), approved: d.approved },
+            .None => .Idle,
+        },
+        5 => .Closing,
+        6 => .Undo,
+        _ => .Idle,
+    }
+}
+
+/// Sends a string to the page. False if there is no page to take it.
+pub fn send(message: str) -> bool needs { Native } {
+    try {
+        let _ = Native.send(std.bytes.of_str(message).view_of())?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Opens an approval window for `request`. False means no answer will come: treat it as no.
+pub fn ask(request: str) -> bool needs { Native } {
+    try {
+        let _ = Native.ask(std.bytes.of_str(request).view_of())?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Takes a request and its window away. No answer follows.
+pub fn cancel(id: str) needs { Native } {
+    // A failure means it is already gone.
+    let _ = try Native.ask_cancel(std.bytes.of_str(id).view_of())
+}
+
+pub fn close() needs { Native } {
+    Native.close()
+}
+
+/// A plain native message, outside the app's window.
+pub fn tell(title: str, message: str) needs { Native, std.sys.Stdio } {
+    try {
+        let _ = Native.tell(std.bytes.of_str(title).view_of(), std.bytes.of_str(message).view_of())?
+    } catch {
+        std.os.Errno { .. } => std.sys.Stdio.eprintln("$title: $message"),
+    }
+}
+
+/// The folder of the running program, or "".
+pub fn exe_folder() -> str needs { Native } {
+    let room: Vec<u8> = std.Vec.filled(8192, 0)
+    let n: i64 = (try Native.exe_folder(mut room.items.slice_mut(0, 8192))).ok() ?? -1
+    if n < 0 { return "" }
+    (try std.text.from_utf8_slice(room.view_of()[0..n.to_u64()])).ok() ?? ""
+}

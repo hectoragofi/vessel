@@ -1,0 +1,10 @@
+namespace notes
+
+test "a note is a plain .md file name, and its title is its first line" {
+    for bad in ["", ".md", "a.txt", "sub/a.md", "sub\\a.md", "../a.md", "ü", "ü.m", "€€"] {
+        assert !is_note_name(bad)
+    }
+    assert is_note_name("Ideas.MD") && is_note_name("ü.md")
+    assert title_of("x.md", "\n  ## Plan  \ntext") == "Plan"
+    assert title_of("x.md", "#\n\n") == "x"
+}

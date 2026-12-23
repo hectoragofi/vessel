@@ -1,0 +1,31 @@
+/// The Windows host: a WebView2 window, the native approval window and the loop that joins them to
+/// the core and the agent endpoint. The only package with C. It decides nothing about policy.
+Package {
+    name: "vessel_win"
+    src: "."
+    caps: [.Fs, .Net, .Random, .Clock, .Stdio, .Env]
+    test_caps: [.Fs, .Net, .Random, .Clock, .Stdio, .Env]
+    deps: [
+        Dep { name: "vessel", caps: [.Fs, .Clock] }
+        Dep { name: "vessel_mcp", caps: [.Fs, .Net, .Random, .Clock, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["vessel_win_*"]
+        windows: Link {
+            c_sources: [
+                "host/json.c"
+                "host/policy.c"
+                "host/text.c"
+                "host/queue.c"
+                "host/model.c"
+                "host/draw.c"
+                "host/vessel_win.c"
+                "host/approve.c"
+            ]
+            include_dirs: ["host", "host/webview2"]
+            c_flags: ["-std=c17", "-D_CRT_SECURE_NO_WARNINGS", "-DUNICODE", "-D_UNICODE"]
+            lib_dirs: ["host/webview2"]
+            libs: ["WebView2LoaderStatic", "user32", "gdi32", "ole32", "shell32", "advapi32", "shlwapi", "version"]
+        }
+    }
+}
