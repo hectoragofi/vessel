@@ -1,0 +1,9 @@
+.blood/
+node_modules/
+dist/
+build/
+test-output/
+*.exe
+*.obj
+*.pdb
+*.wasm

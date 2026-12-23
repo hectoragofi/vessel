@@ -1,0 +1,132 @@
+# Vessel: plan and contract
+
+Vessel is a desktop app framework for Blood. The frontend is a web page (React first), the backend is
+Blood, and every backend command is also a tool that an AI agent can use safely.
+
+This file is the contract between builders. If the code needs something different, change this file
+first and say why. Do not quietly build something else.
+
+## What makes it different
+
+1. **Agents rehearse before they act.** An agent's change runs on an overlay first. The owner sees the
+   exact changes and approves them. Vessel then applies those recorded changes. It does not run the
+   command a second time.
+2. **Permissions come from the compiler.** Each command's `needs` row is read from Blood's own
+   signature output, so the permission list can't drift from the code.
+3. **The same app also runs as a link.** The backend compiles to WebAssembly with an in-memory disk.
+
+## Status
+
+Update this section only with results that were actually run.
+
+- 23 Dec 2026, step 0 done: Blood 0.0.19 (Windows archive from Blood's own CI run 51186235186 on `dev`,
+  checksum verified) runs natively here. `blood new`, `check`, `test` and `build` pass. Hello is 78,848 bytes.
+
+## Layout
+
+| Folder | Holds | Rules |
+|---|---|---|
+| `pkg/vessel/` | Core: protocol, commands, gate, overlay, audit log, MCP | Pure Blood. No FFI. Must build for Windows and wasm32 |
+| `pkg/vessel_win/` | Windows host: window, WebView2, approval dialog | The only place with C. No policy decisions here |
+| `js/` | `@vessel/api`: typed `invoke`, events, transports | TypeScript, no runtime dependencies |
+| `cli/` | `vessel new`, `dev`, `build`, `share`, `check`, `permissions` | Blood |
+| `examples/notes/` | Notes app: React and Blood | Uses only public APIs |
+| `skills/vessel/` | Guide for coding agents | Every example in it must compile |
+
+## Wire protocol, version 1
+
+UTF-8 JSON, one object per message.
+
+```text
+request   {"v":1,"id":"<string>","cmd":"notes.save","args":{...}}
+success   {"v":1,"id":"<same>","ok":true,"value":<json>}
+failure   {"v":1,"id":"<same>","ok":false,"error":{"code":"<code>","message":"<text>"}}
+event     {"v":1,"event":"<name>","data":<json>}
+```
+
+Codes: `bad_request`, `unknown_command`, `bad_args`, `denied`, `needs_approval`, `stale`,
+`outside_scope`, `failed`, `too_large`. A request over 4 MiB is refused with `too_large`.
+
+The caller is **never** part of the message. The transport sets it, because a page or an agent could lie.
+
+## Commands
+
+A command is a plain public function, not a service operation. Blood's `std.meta.FnSig.needs` is filled
+in for a function being derived, but it is always empty for service operations (`std/meta.blood`).
+
+```blood
+@derive(vessel.Command)
+pub fn save(path: str, body: str) -> NoteInfo needs { std.sys.Fs } fails { std.sys.IoError } { ... }
+```
+
+This is the intended shape, not proven yet. The derive should produce the command's name, risk, services,
+JSON argument decoding, result encoding and JSON schema. If a derive can't do part of this, the
+fallback is a build step that reads `blood map --sig`.
+
+## Callers and risk
+
+`Caller` is `.Ui` or `.Agent(name)`. Each command has one risk:
+
+| Risk | From the page | From an agent |
+|---|---|---|
+| `read` | runs | runs, on a file system that refuses writes |
+| `write` | runs | rehearsed, then needs approval |
+| `danger` | needs approval | rehearsed where possible, always needs approval |
+
+- A command with no declared risk counts as `write`.
+- A command that says `read` but tries to write fails with `denied`. A label is not trusted by itself.
+- A command that needs network, processes or FFI can't be rehearsed. The approval then shows the exact
+  arguments and says plainly that there is no preview.
+
+## Rehearsal
+
+1. Run the command on `OverlayFs`: reads fall through to the real disk, writes stay in memory.
+2. Record each change: path, kind (create, edit, delete, rename), old content hash, old and new bytes.
+3. Create an approval holding the command, the arguments and the recorded changes. It works once and
+   expires after 10 minutes.
+4. On approval, check every old hash again. If a file changed since, fail with `stale` and apply nothing.
+5. Save the old bytes for undo, then apply the recorded changes. If one fails halfway, restore the rest.
+6. Write the audit entry.
+
+## Rules that must not break
+
+- **The page can't approve anything.** Approval happens in a native dialog outside the web page.
+- **Agents can't approve anything.** There is no approve tool in MCP and no protocol message for it.
+- **Files stay inside the app's folders.** Check after resolving the real path. Refuse `..` escapes,
+  symlinks and junctions that lead outside, UNC and device paths, alternate data streams and reserved names.
+- **Only the app's own page can send commands.** Check the origin of every message. Other links open in
+  the normal browser. Developer tools are off in release builds.
+- **Text from an agent is data.** The dialog shows it as plain text, marks it as coming from the agent,
+  and makes hidden or direction-changing characters visible.
+- **Unsure means no.** An unknown risk, caller or service is refused.
+
+Known limit: Blood is pre-alpha and its ownership checker has known gaps. Vessel limits what commands an
+agent can call. It is not a sandbox for hostile native code. Say this in the README.
+
+## Agent access
+
+`notes.exe --mcp` serves MCP over stdio. Each command becomes one tool with a JSON schema and its risk.
+A rehearsed call returns `needs_approval` with a summary of the changes, and the dialog opens for the
+owner. The agent gets the result through a `vessel_status` tool.
+
+## Steps
+
+| Step | Done when |
+|---|---|
+| 0. Compiler | `blood new`, `test` and `build` work on this PC |
+| 1. Window | A window shows a React page, and a button calls Blood and shows the reply |
+| 2. Core | Protocol, gate, overlay, approval, undo and audit log pass tests on a fake disk |
+| 3. Agents | An MCP client lists tools, reads freely, and can't change a file without approval |
+| 4. Link | The same notes app runs in a browser with an in-memory disk |
+| 5. Tools | Typed commands, `vessel new`, `dev` and `build` |
+
+Steps 1 and 2 don't depend on each other. Step 3 needs step 2. Step 4 needs the core only.
+
+## Working rules for builders
+
+- Stay inside the folder you were given. Ask the manager before changing another one or this file.
+- Never open a window on the owner's desktop. GUI tests run in Windows Sandbox through `claude-box`.
+- Never copy code from other projects. Vapor (`gcole14/Vapor`) has no licence, so don't read it for code.
+- Write the failing test first for every rule in "Rules that must not break".
+- One build at a time. This PC is short on memory and disk.
+- Report what you ran and what it printed. "Should work" is not a result.
