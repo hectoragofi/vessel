@@ -113,6 +113,11 @@ export function createClient<C extends CommandMap<C> = Record<never, never>, E =
 
     if (v !== PROTOCOL_VERSION) return ignore("its protocol version is not 1");
     if (typeof event !== "string") return ignore("it is neither a reply nor an event");
+    // The owner is being asked to approve this call, so it may take far longer than usual.
+    if (event === "vessel.waiting") {
+      const waiting = (data as { id?: unknown } | null | undefined)?.id;
+      if (typeof waiting === "string") clearTimeout(pending.get(waiting)?.timer);
+    }
     for (const listener of [...(listeners.get(event) ?? [])]) {
       // A handler removed by an earlier one must not run.
       if (!listeners.get(event)?.has(listener)) continue;

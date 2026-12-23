@@ -12,6 +12,7 @@ const HOST_CODES = [
   "needs_approval",
   "stale",
   "outside_scope",
+  "not_found",
   "failed",
   "too_large",
 ] as const;

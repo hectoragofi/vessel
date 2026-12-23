@@ -56,14 +56,12 @@ describe("notes store", () => {
     expect(doc()).toMatchObject({ text: "mine, more", conflict: { theirs: "agent" } });
   });
 
-  it("notices a change that sent no event before it saves", async () => {
+  it("opens the conflict panel on a stale save, when no event came", async () => {
     store.edit("ideas.md", "mine");
-    const emit = vi.spyOn(host.transport, "emit").mockImplementation(() => {});
-    host.controls.change("ideas.md", "silent");
-    emit.mockRestore();
+    host.controls.change("ideas.md", "silent", false);
     await settle();
     expect(disk()).toBe("silent");
-    expect(doc().conflict).toEqual({ theirs: "silent" });
+    expect(doc().conflict).toMatchObject({ theirs: "silent" });
   });
 
   it.each(["keepMine", "useTheirs", "keepBoth"] as const)("resolves a conflict: %s", async (choice) => {
@@ -96,18 +94,82 @@ describe("notes store", () => {
   });
 
   it("does not delete a change the owner has not seen", async () => {
-    const emit = vi.spyOn(host.transport, "emit").mockImplementation(() => {});
-    host.controls.change("ideas.md", "unseen");
-    emit.mockRestore();
+    host.controls.change("ideas.md", "unseen", false);
     await store.remove("ideas.md");
     expect(disk()).toBe("unseen");
-    expect(doc().conflict).toEqual({ theirs: "unseen" });
+    expect(doc().conflict).toMatchObject({ theirs: "unseen" });
   });
 
   it("creates without overwriting, whatever the case of the name", async () => {
     await store.create("IDEAS");
     expect(store.getState().selected).toBe("IDEAS 2.md");
     expect(disk()).toContain("# Ideas");
+  });
+
+  it("saves without reading first, sending the last hash", async () => {
+    const sent = vi.spyOn(host.transport, "send");
+    store.edit("ideas.md", "one");
+    await settle();
+    store.edit("ideas.md", "two");
+    await settle();
+    const requests = sent.mock.calls.map(([text]) => JSON.parse(text));
+    expect(requests.map((r) => r.cmd)).toEqual(["notes.save", "notes.list", "notes.save", "notes.list"]);
+    expect(requests[2].args.base_hash).not.toBe(requests[0].args.base_hash);
+    expect(disk()).toBe("two");
+  });
+
+  it("asks again if the file changes again before Keep mine", async () => {
+    store.edit("ideas.md", "mine");
+    host.controls.change("ideas.md", "first");
+    await settle();
+    host.controls.change("ideas.md", "second", false);
+    await store.keepMine("ideas.md");
+    expect(disk()).toBe("second");
+    expect(doc().conflict).toMatchObject({ theirs: "second" });
+  });
+
+  it("opens the panel when the file was deleted, and can recreate it", async () => {
+    store.edit("ideas.md", "mine");
+    await host.transport.send(JSON.stringify({ v: 1, id: "x", cmd: "notes.delete", args: { path: "ideas.md" } }));
+    await settle();
+    expect(doc().conflict).toEqual({ theirs: null, hash: null });
+    await store.keepMine("ideas.md");
+    expect(disk()).toBe("mine");
+  });
+
+  it("builds on its own save when the reply was lost", async () => {
+    const send = host.transport.send.bind(host.transport);
+    // The host writes, but the reply never reaches the page.
+    const lost = vi.spyOn(host.transport, "send").mockImplementationOnce((text) => {
+      send(text.replace(/"id":"[^"]+"/, '"id":"elsewhere"'));
+    });
+    store.edit("ideas.md", "one");
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(doc().error).toContain("No reply");
+    store.edit("ideas.md", "one two");
+    await settle();
+    await settle();
+    lost.mockRestore();
+    expect(doc()).toMatchObject({ conflict: null, error: null });
+    expect(disk()).toBe("one two");
+  });
+
+  it("re-reads only what the changed paths name", async () => {
+    const sent = vi.spyOn(host.transport, "send");
+    const commands = () => sent.mock.calls.map(([text]) => JSON.parse(text).cmd);
+    for (const data of [null, {}, { paths: "ideas.md" }, { paths: [1, "", "../secret", "__proto__"] }]) {
+      host.transport.emit("vessel.changed", data);
+    }
+    host.transport.emit("notes.changed", { path: "ideas.md" });
+    await settle();
+    expect(commands()).toEqual([]);
+    host.transport.emit("vessel.changed", { paths: ["other.md"] });
+    await settle();
+    expect(commands()).toEqual(["notes.list"]);
+    sent.mockClear();
+    host.transport.emit("vessel.changed", { paths: ["IDEAS.md"] });
+    await settle();
+    expect(commands()).toEqual(["notes.list", "notes.read"]);
   });
 
   it("makes safe file names", () => {

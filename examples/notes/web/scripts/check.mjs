@@ -1,9 +1,12 @@
+// Headless browser check of the built app: `pnpm check`. It saves screenshots in test-output/.
+// Needs Playwright's headless shell: `pnpm exec playwright-core install chromium-headless-shell`.
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
-import { extname, join, resolve } from "node:path";
-import { chromium } from "playwright";
+import { extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
 
-const web = resolve(process.argv[2]);
+const web = fileURLToPath(new URL("..", import.meta.url));
 const dist = join(web, "dist"), out = join(web, "test-output");
 await mkdir(out, { recursive: true });
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
@@ -17,7 +20,7 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}/some/folder/`;
 
-const browser = await chromium.launch({ headless: true, executablePath: process.env.SHELL_EXE });
+const browser = await chromium.launch({ headless: true });
 let failed = 0;
 const check = (name, ok, extra = "") => { if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${name} ${extra}`); };
 
@@ -110,6 +113,19 @@ for (const [width, scheme] of [[1100, "light"], [1100, "dark"], [480, "light"], 
   await page.waitForTimeout(300);
   check("undo", (await disk("Trip plan.md"))?.endsWith("changed it again."));
   check("no sideways scroll", (await overflow()) <= 0, String(await overflow()));
+
+  // A change that sends no event is caught by the stale save.
+  await page.goto(base);
+  await item("Ideas").click();
+  await status("Saved");
+  await page.evaluate(() => window.vesselPreview.change("ideas.md", "Changed with no event.", false));
+  await box().press("Control+End");
+  await page.keyboard.type("Typed over it.");
+  await status("File changed");
+  check("stale save opens the panel", await page.getByText("This file changed elsewhere").isVisible());
+  check("stale save leaves the file", (await disk("ideas.md")) === "Changed with no event.");
+  await shot("11-stale");
+  page.once("dialog", (d) => d.accept());
 
   // Keyboard only: fresh page, arrows, Enter, Escape, Delete.
   await page.goto(base);

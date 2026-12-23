@@ -8,7 +8,8 @@
     "api": "pnpm --dir ../../../js install && pnpm --dir ../../../js build",
     "build": "pnpm run api && tsc && vite build",
     "typecheck": "pnpm run api && tsc",
-    "test": "pnpm run api && vitest run"
+    "test": "pnpm run api && vitest run",
+    "check": "pnpm run build && node scripts/check.mjs"
   },
   "dependencies": {
     "@vessel/api": "link:../../../js",
@@ -19,6 +20,7 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
+    "playwright-core": "1.63.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.5",
     "vitest": "^5.1.2"

@@ -29,7 +29,8 @@ Rules for a command map:
 
 `invoke` rejects with `VesselError { code, message }`. Codes are the host codes in
 `docs/PLAN.md`, plus `timeout`, `closed` and `no_host`, which only the client produces.
-A `timeout` does not mean the command did not run.
+A `timeout` does not mean the command did not run. When the host sends `vessel.waiting` for a call
+(it is waiting for the owner's approval), the client stops that call's timeout and waits for the reply.
 
 ## Transports
 

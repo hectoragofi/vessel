@@ -21,7 +21,7 @@ Update this section only with results that were actually run.
 
 - 23 Dec 2026, step 0 done: Blood 0.0.19 (Windows archive from Blood's own CI run 51186235186 on `dev`,
   checksum verified) runs natively here. `blood new`, `check`, `test` and `build` pass. Hello is 78,848 bytes.
-- 23 Dec 2026, JavaScript side built: `js/` passes 47 tests and `examples/notes/web/` passes 13, both rerun by
+- 23 Dec 2026, JavaScript side built: `js/` passes 51 tests and `examples/notes/web/` passes 18, both rerun by
   the manager. The app has only run in a headless browser with an in-memory host, never in WebView2.
 
 ## Layout
@@ -54,7 +54,8 @@ Two events belong to Vessel itself:
 - `vessel.waiting`, data `{"id":"<request id>"}`: this call is waiting for the owner's approval. The client
   stops its timeout for that call. The reply comes after the owner decides, or is `denied` on expiry.
 - `vessel.changed`, data `{"paths":["<path inside the app's folder>"]}`: sent after an agent's approved
-  changes or an undo is applied. An app may send its own events too, such as `notes.changed`.
+  changes or an undo is applied. Paths use `/` and are relative to the app's data folder, the same base
+  that commands use. An app may send its own events too. Edits by other programs don't send this event yet.
 
 A client that stops waiting does not cancel the command.
 
@@ -90,7 +91,8 @@ fallback is a build step that reads `blood map --sig`.
   arguments and says plainly that there is no preview.
 
 - Saving over a file takes the hash the caller last read (`base_hash`) and fails with `stale` if the file
-  has changed since. The check and the write happen in one command.
+  has changed since. The check and the write happen in one command. Deleting takes `base_hash` too. If the
+  file is gone, both fail with `not_found`.
 - Something the page can undo itself, such as deleting a note, is `write`, not `danger`.
 
 ## Rehearsal

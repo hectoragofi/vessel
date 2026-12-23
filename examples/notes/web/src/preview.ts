@@ -4,6 +4,13 @@ import type { NoteInfo } from "./commands";
 
 const HOUR = 3_600_000;
 
+/** Stands in for the host's content hash (FNV-1a). */
+function hashOf(body: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < body.length; i++) hash = Math.imul(hash ^ body.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(16);
+}
+
 const SAMPLES: [path: string, hoursAgo: number, body: string][] = [
   [
     "ideas.md",
@@ -38,7 +45,7 @@ export function previewHost(search: string) {
 
   const transport = memoryTransport(async (command, args) => {
     if (mode === "slow") await new Promise((done) => setTimeout(done, 4000));
-    const { path = "", body = "" } = args as { path?: string; body?: string };
+    const { path = "", body = "", base_hash = null } = args as { path?: string; body?: string; base_hash?: string | null };
     switch (command) {
       case "notes.list":
         if (mode === "error") {
@@ -48,15 +55,20 @@ export function previewHost(search: string) {
         return [...files.keys()].map(info);
       case "notes.read": {
         const file = files.get(path);
-        if (!file) throw new VesselError("failed", `${path} does not exist.`);
-        return { path, body: file.body };
+        if (!file) throw new VesselError("not_found", `${path} does not exist.`);
+        return { path, body: file.body, hash: hashOf(file.body) };
       }
-      case "notes.save":
+      case "notes.save": {
         if (failSaves) throw new VesselError("failed", "The disk is full.");
+        const file = files.get(path);
+        if ((file ? hashOf(file.body) : null) !== base_hash) {
+          throw new VesselError("stale", `${path} changed since it was read.`);
+        }
         files.set(path, { body, modified_ms: Date.now() });
-        return info(path);
+        return { ...info(path), hash: hashOf(body) };
+      }
       case "notes.delete":
-        if (!files.delete(path)) throw new VesselError("failed", `${path} does not exist.`);
+        if (!files.delete(path)) throw new VesselError("not_found", `${path} does not exist.`);
         return null;
       default:
         throw new VesselError("unknown_command", `No command ${command}.`);
@@ -65,9 +77,9 @@ export function previewHost(search: string) {
 
   /** For trying things from the console: what an agent or another program would do. */
   const controls = {
-    change(path: string, body: string) {
+    change(path: string, body: string, notify = true) {
       files.set(path, { body, modified_ms: Date.now() });
-      transport.emit("notes.changed", { path });
+      if (notify) transport.emit("vessel.changed", { paths: [path] });
     },
     failSaves(on: boolean) {
       failSaves = on;

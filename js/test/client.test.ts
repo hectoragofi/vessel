@@ -136,6 +136,7 @@ describe("requests and replies", () => {
     "needs_approval",
     "stale",
     "outside_scope",
+    "not_found",
     "failed",
     "too_large",
   ])("passes on the host code %s", async (code) => {
@@ -225,6 +226,51 @@ describe("timeouts, closing and limits", () => {
     await Promise.resolve();
     expect(events).toEqual([1]);
     expect(({} as { handler?: unknown }).handler).toBeUndefined();
+  });
+});
+
+describe("vessel.waiting", () => {
+  const waiting = (id: unknown) => ({ v: 1, event: "vessel.waiting", data: { id } });
+
+  it("keeps waiting past the timeout, for that call only", async () => {
+    vi.useFakeTimers();
+    const { client, sent, push, ok } = setup({ timeoutMs: 100 });
+    const held = client.invoke("echo", { n: 1 });
+    const other = codeOf(client.invoke("echo", { n: 2 }));
+    push(waiting(sent[0]!.id));
+    push(waiting(sent[0]!.id));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(await other).toBe("timeout");
+    ok(0, 7);
+    expect(await held).toBe(7);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("still rejects on close()", async () => {
+    vi.useFakeTimers();
+    const { client, sent, push } = setup({ timeoutMs: 100 });
+    const held = codeOf(client.invoke("echo", { n: 1 }));
+    push(waiting(sent[0]!.id));
+    await vi.advanceTimersByTimeAsync(1000);
+    client.close();
+    expect(await held).toBe("closed");
+  });
+
+  it("ignores finished, timed-out, unknown and malformed ids", async () => {
+    vi.useFakeTimers();
+    const { client, sent, push, ok, errors } = setup({ timeoutMs: 100 });
+    const done = client.invoke("echo", { n: 1 });
+    ok(0, 1);
+    const late = codeOf(client.invoke("echo", { n: 2 }));
+    await vi.advanceTimersByTimeAsync(100);
+    const open = codeOf(client.invoke("echo", { n: 3 }));
+    for (const id of [sent[0]!.id, sent[1]!.id, "nobody", "__proto__", 5]) push(waiting(id));
+    push({ v: 1, event: "vessel.waiting", data: null });
+    push({ v: 1, event: "vessel.waiting" });
+    push({ v: 2, event: "vessel.waiting", data: { id: sent[2]!.id } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect([await done, await late, await open]).toEqual([1, "timeout", "timeout"]);
+    expect(errors).toHaveLength(1); // only the wrong version
   });
 });
 

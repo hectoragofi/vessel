@@ -1,4 +1,4 @@
-import type { Client } from "@vessel/api";
+import { VesselError, type Client } from "@vessel/api";
 import type { Commands, Events, NoteInfo } from "./commands";
 
 export interface Doc {
@@ -6,6 +6,8 @@ export interface Doc {
   phase: "loading" | "ready" | "unreadable" | "deleting";
   /** What the file held when last seen. `null`: there is no file. */
   base: string | null;
+  /** The hash of `base`, sent with each save. */
+  hash: string | null;
   /** What the editor shows. */
   text: string;
   saving: boolean;
@@ -14,7 +16,7 @@ export interface Doc {
   /** A body that was sent but not confirmed, so it is recognised as ours later. */
   attempted: string | null;
   /** Set when the file and the editor both changed. `theirs: null`: the file was deleted. */
-  conflict: { theirs: string | null } | null;
+  conflict: { theirs: string | null; hash: string | null } | null;
   /** The text was just replaced by a change from outside. */
   updated: boolean;
 }
@@ -40,6 +42,25 @@ export const AUTOSAVE_MS = 700;
 export const isUnsaved = (doc: Doc) => doc.phase === "ready" && (doc.conflict !== null || doc.text !== doc.base);
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const hasCode = (error: unknown, code: VesselError["code"]) => error instanceof VesselError && error.code === code;
+
+interface File {
+  body: string;
+  hash: string;
+}
+
+/**
+ * The paths in a `vessel.changed` event, in a comparable form. They are untrusted:
+ * they are only ever matched against paths the app already has, never opened.
+ */
+function changedPaths(data: unknown): string[] {
+  const paths = (data as { paths?: unknown } | null | undefined)?.paths;
+  if (!Array.isArray(paths)) return [];
+  return paths
+    .filter((path): path is string => typeof path === "string")
+    .map((path) => path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase())
+    .filter((path) => path !== "");
+}
 
 /** Turns a typed name into a file name without folders or characters Windows refuses. */
 export function fileName(name: string): string {
@@ -79,7 +100,7 @@ export class NotesStore {
 
   constructor(client: Client<Commands, Events>) {
     this.client = client;
-    client.on("notes.changed", () => void this.outsideChange());
+    client.on("vessel.changed", (data) => void this.outsideChange(changedPaths(data)));
   }
 
   subscribe = (listener: () => void) => {
@@ -137,14 +158,27 @@ export class NotesStore {
     return notes;
   }
 
-  /** The file's content, or `null` if it is gone. */
-  private async readDisk(path: string): Promise<string | null> {
+  /** The file as it is now, or `null` if it is gone. */
+  private async readDisk(path: string): Promise<File | null> {
     try {
-      return (await this.client.invoke("notes.read", { path })).body;
+      return await this.client.invoke("notes.read", { path });
     } catch (error) {
-      const notes = await this.client.invoke("notes.list");
-      if (notes.some((n) => n.path === path)) throw error;
-      return null;
+      if (hasCode(error, "not_found")) return null;
+      throw error;
+    }
+  }
+
+  /** Writes a new note under the name `pick` chooses. It can never replace a file. */
+  private async saveNew(pick: (notes: NoteInfo[]) => string, body: string): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      const path = pick(await this.refreshList());
+      try {
+        await this.client.invoke("notes.save", { path, body, base_hash: null });
+        return path;
+      } catch (error) {
+        // Something took the name between the list and the save.
+        if (!hasCode(error, "stale") || attempt === 3) throw error;
+      }
     }
   }
 
@@ -176,6 +210,7 @@ export class NotesStore {
         path,
         phase: "loading",
         base: null,
+        hash: null,
         text: "",
         saving: false,
         error: null,
@@ -186,8 +221,8 @@ export class NotesStore {
     });
     await this.queue(path, async () => {
       try {
-        const { body } = await this.client.invoke("notes.read", { path });
-        this.patch(path, { phase: "ready", base: body, text: body });
+        const { body, hash } = await this.client.invoke("notes.read", { path });
+        this.patch(path, { phase: "ready", base: body, hash, text: body });
       } catch (error) {
         this.patch(path, { phase: "unreadable", error: reason(error) });
       }
@@ -209,40 +244,61 @@ export class NotesStore {
       if (!doc || doc.phase !== "ready" || doc.conflict) return;
       if (doc.text === doc.base) return this.patch(path, { error: null });
       this.patch(path, { saving: true });
-      let body: string | null = null;
+      const body = doc.text;
       try {
-        // Read first: notes.save has no precondition, so this is the guard against overwriting.
-        const disk = await this.readDisk(path);
-        const now = this.doc(path);
-        if (!now) return;
-        if (disk !== now.base && disk !== now.attempted) {
-          if (disk === now.text) return this.patch(path, { base: disk, saving: false, error: null, attempted: null });
-          return this.patch(path, { conflict: { theirs: disk }, saving: false, error: null });
-        }
-        body = now.text;
-        await this.client.invoke("notes.save", { path, body });
-        this.patch(path, { base: body, saving: false, error: null, attempted: null });
+        const { hash } = await this.client.invoke("notes.save", { path, body, base_hash: doc.hash });
+        this.patch(path, { base: body, hash, saving: false, error: null, attempted: null });
         if (this.doc(path)?.text !== body) this.schedule(path);
         await this.refreshList().catch(() => {});
       } catch (error) {
-        this.patch(path, { saving: false, error: reason(error), ...(body !== null && { attempted: body }) });
+        if (hasCode(error, "stale") || hasCode(error, "not_found")) return this.stale(path);
+        this.patch(path, { saving: false, error: reason(error), attempted: body });
       }
     });
   }
 
-  async outsideChange() {
+  /** A save was refused: find out what the file holds now. */
+  private async stale(path: string) {
+    let disk: File | null;
     try {
-      await this.refreshList();
+      disk = await this.readDisk(path);
     } catch (error) {
-      this.set({ notice: `Couldn't refresh the list. ${reason(error)}` });
+      return this.patch(path, { saving: false, error: reason(error) });
     }
-    await Promise.all([...this.state.docs.keys()].map((path) => this.sync(path)));
+    const doc = this.doc(path);
+    if (!doc) return;
+    const theirs = disk?.body ?? null;
+    const hash = disk?.hash ?? null;
+    const settled = { saving: false, error: null, attempted: null };
+    if (theirs === doc.text) return this.patch(path, { ...settled, base: theirs, hash });
+    // An earlier save that was not confirmed did land: build on it.
+    if (theirs !== null && theirs === doc.attempted) {
+      this.patch(path, { ...settled, base: theirs, hash });
+      return this.schedule(path);
+    }
+    this.patch(path, { ...settled, conflict: { theirs, hash } });
+  }
+
+  async outsideChange(paths: string[]) {
+    // A changed path affects the file it names, and everything below it if it is a folder.
+    const affects = (file: string) => {
+      const name = file.toLowerCase();
+      return paths.some((path) => name === path || name.startsWith(`${path}/`));
+    };
+    if (paths.some((path) => path.endsWith(".md")) || this.state.notes.some((n) => affects(n.path))) {
+      try {
+        await this.refreshList();
+      } catch (error) {
+        this.set({ notice: `Couldn't refresh the list. ${reason(error)}` });
+      }
+    }
+    await Promise.all([...this.state.docs.keys()].filter(affects).map((path) => this.sync(path)));
   }
 
   private sync(path: string) {
     return this.queue(path, async () => {
       if (this.doc(path)?.phase !== "ready") return;
-      let disk: string | null;
+      let disk: File | null;
       try {
         disk = await this.readDisk(path);
       } catch (error) {
@@ -251,22 +307,23 @@ export class NotesStore {
       }
       const doc = this.doc(path);
       if (!doc) return;
-      if (disk === doc.text) return this.patch(path, { base: disk, conflict: null, error: null });
-      if (disk === doc.base || (disk !== null && disk === doc.attempted)) {
-        const wasConflict = doc.conflict !== null;
-        this.patch(path, { base: disk, conflict: null });
-        if (wasConflict) this.schedule(path);
+      const theirs = disk?.body ?? null;
+      const hash = disk?.hash ?? null;
+      if (theirs === doc.text) return this.patch(path, { base: theirs, hash, conflict: null, error: null });
+      if (theirs === doc.base || (theirs !== null && theirs === doc.attempted)) {
+        this.patch(path, { base: theirs, hash, conflict: null });
+        if (doc.conflict || theirs !== doc.base) this.schedule(path);
         return;
       }
       if (!doc.conflict && doc.text === doc.base) {
-        if (disk !== null) return this.patch(path, { base: disk, text: disk, updated: true });
+        if (theirs !== null) return this.patch(path, { base: theirs, hash, text: theirs, updated: true });
         this.drop(path);
         this.set({ notice: `${path} was deleted outside this window.` });
         if (this.state.selected === path) await this.selectNear(0);
         return;
       }
       this.cancelTimer(path);
-      this.patch(path, { conflict: { theirs: disk } });
+      this.patch(path, { conflict: { theirs, hash } });
     });
   }
 
@@ -280,7 +337,7 @@ export class NotesStore {
   async keepMine(path: string) {
     const conflict = this.doc(path)?.conflict;
     if (!conflict) return;
-    this.patch(path, { base: conflict.theirs, conflict: null });
+    this.patch(path, { base: conflict.theirs, hash: conflict.hash, conflict: null });
     await this.save(path);
   }
 
@@ -289,7 +346,8 @@ export class NotesStore {
     const conflict = this.doc(path)?.conflict;
     if (!conflict) return;
     if (conflict.theirs !== null) {
-      this.patch(path, { base: conflict.theirs, text: conflict.theirs, conflict: null, error: null });
+      const { theirs, hash } = conflict;
+      this.patch(path, { base: theirs, hash, text: theirs, conflict: null, error: null });
       return;
     }
     this.drop(path);
@@ -302,8 +360,8 @@ export class NotesStore {
     const doc = this.doc(path);
     if (!doc?.conflict) return;
     try {
-      const copy = freePath(`${path.replace(/\.md$/i, "")} (my edits)`, await this.refreshList());
-      await this.client.invoke("notes.save", { path: copy, body: doc.text });
+      const stem = `${path.replace(/\.md$/i, "")} (my edits)`;
+      const copy = await this.saveNew((notes) => freePath(stem, notes), doc.text);
       await this.useTheirs(path);
       await this.refreshList();
       this.set({ notice: `Your edits are in ${copy}.` });
@@ -315,8 +373,7 @@ export class NotesStore {
   async create(name: string): Promise<boolean> {
     try {
       const stem = fileName(name);
-      const path = freePath(stem, await this.refreshList());
-      await this.client.invoke("notes.save", { path, body: `# ${stem}\n\n` });
+      const path = await this.saveNew((notes) => freePath(stem, notes), `# ${stem}\n\n`);
       await this.refreshList();
       this.set({ notice: null });
       await this.select(path);
@@ -337,12 +394,13 @@ export class NotesStore {
       if (before?.phase === "ready") this.patch(path, { phase: "deleting" });
       try {
         const disk = await this.readDisk(path);
+        const theirs = disk?.body ?? null;
         // A change the owner has not seen must not be deleted with the note.
-        if (before?.phase === "ready" && disk !== before.base && disk !== before.text) {
-          this.patch(path, { phase: "ready", conflict: { theirs: disk } });
+        if (before?.phase === "ready" && ![before.base, before.text, before.attempted].includes(theirs)) {
+          this.patch(path, { phase: "ready", conflict: { theirs, hash: disk?.hash ?? null } });
           return;
         }
-        const body = before?.phase === "ready" ? before.text : disk;
+        const body = before?.phase === "ready" ? before.text : theirs;
         if (disk !== null) await this.client.invoke("notes.delete", { path });
         this.drop(path);
         this.set({
@@ -367,11 +425,11 @@ export class NotesStore {
     if (!last) return;
     this.set({ deleted: this.state.deleted.slice(0, -1) });
     try {
-      const notes = await this.refreshList();
-      const taken = notes.some((n) => n.path.toLowerCase() === last.path.toLowerCase());
-      // Something new has the old name: restore beside it, never over it.
-      const path = taken ? freePath(`${last.path.replace(/\.md$/i, "")} (restored)`, notes) : last.path;
-      await this.client.invoke("notes.save", { path, body: last.body });
+      // Something new may have the old name: restore beside it, never over it.
+      const path = await this.saveNew((notes) => {
+        const taken = notes.some((n) => n.path.toLowerCase() === last.path.toLowerCase());
+        return taken ? freePath(`${last.path.replace(/\.md$/i, "")} (restored)`, notes) : last.path;
+      }, last.body);
       await this.refreshList();
       this.set({ notice: null });
       await this.select(path);
