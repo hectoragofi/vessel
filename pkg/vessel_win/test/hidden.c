@@ -580,6 +580,8 @@ static void pictures(void) {
     CHECK(!seen_visible, "taking the pictures never marked a window visible");
 }
 
+static void test_history(void);
+
 static void test_approval(void) {
     vwt_on_dialog = on_dialog;
     wait_answer(); /* drain page events */
@@ -755,6 +757,8 @@ static void test_approval(void) {
     test_content();
 
     pictures();
+
+    test_history(); /* needs the app window, which closes below */
 
     CHECK(ask_id("m1") == 0 && ask_id("m2") == 0, "two waiting when the app window closes");
     PostMessageW(vwt_window(), WM_CLOSE, 0, 0);
@@ -1163,7 +1167,6 @@ int wmain(int argc, wchar_t **argv) {
           "timeout 250 ms runs out with kind 0");
 
     test_approval();
-    test_history();
     bool closed = false, closing = false;
     since = GetTickCount64();
     for (int i = 0; i < 50 && !closed; i++) {
