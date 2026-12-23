@@ -147,6 +147,13 @@ static void heads(int width, int *sentence, int *note, int *bar) {
     *bar = vm_files(v) > 1 ? VD(36, dpi) : 0;
 }
 
+/* The one column is as wide as what the list shows, which a scroll bar makes narrower. */
+static void fit_column(HWND list) {
+    RECT in;
+    GetClientRect(list, &in);
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, in.right);
+}
+
 static void layout(HWND hwnd) {
     UINT dpi = shown.fonts.dpi;
 #define S(x) VD((x), dpi)
@@ -190,9 +197,7 @@ static void layout(HWND hwnd) {
     vm_wrap(v, (unsigned)(cols < 400 ? cols : 400)); /* a row the painter can always hold */
     MoveWindow(list, lx, ly, lw, lh, TRUE);
     SendMessageW(list, LVM_SETITEMCOUNT, vm_count(v), LVSICF_NOSCROLL);
-    RECT in;
-    GetClientRect(list, &in);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, in.right);
+    fit_column(list);
     InvalidateRect(hwnd, NULL, TRUE);
     PostMessageW(hwnd, WM_LOOK, 0, 0);
 #undef S
@@ -271,6 +276,7 @@ static void open_fold(HWND hwnd, int row) {
     if (row < 0 || !vm_open(v, (size_t)row)) return;
     HWND list = item(hwnd, ID_LIST);
     SendMessageW(list, LVM_SETITEMCOUNT, vm_count(v), LVSICF_NOSCROLL);
+    fit_column(list);
     InvalidateRect(list, NULL, FALSE);
     look(hwnd);
 }
@@ -281,12 +287,6 @@ static LRESULT CALLBACK list_proc(HWND list, UINT msg, WPARAM wp, LPARAM lp) {
     bool moves = msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN;
     if (moves) shown.stepped = false;
     LRESULT result = CallWindowProcW(base, list, msg, wp, lp);
-    if (msg == WM_SIZE) {
-        RECT in;
-        GetClientRect(list, &in);
-        if (CallWindowProcW(base, list, LVM_GETCOLUMNWIDTH, 0, 0) != in.right)
-            CallWindowProcW(base, list, LVM_SETCOLUMNWIDTH, 0, in.right);
-    }
     /* reached with the keyboard, the list shows where it is */
     if (msg == WM_SETFOCUS && CallWindowProcW(base, list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_FOCUSED) < 0) {
         LVITEMW first = {.state = LVIS_FOCUSED | LVIS_SELECTED, .stateMask = LVIS_FOCUSED | LVIS_SELECTED};
