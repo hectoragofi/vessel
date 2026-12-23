@@ -306,8 +306,10 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     RECT who = {r.left, r.top, r.right - size.cx - VD(8, dpi), r.top + VD(18, dpi)};
     vd_marked(d->hDC, p, &who, e->who, shown.fonts.note_strong, ink, VD(18, dpi), 1);
     RECT did = {r.left, r.top + VD(21, dpi), r.right, r.top + VD(57, dpi)};
-    vd_marked(d->hDC, p, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 2);
-    RECT state = {r.left, r.bottom - VD(16, dpi), r.right, r.bottom};
+    int lines = vd_marked(d->hDC, p, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 2);
+    /* right under what it says, so that it can't be read as part of the next one */
+    LONG under = did.top + lines * VD(18, dpi) + VD(3, dpi);
+    RECT state = {r.left, under, r.right, under + VD(16, dpi)};
     vd_text(d->hDC, &state, *e->changed ? "Can\xe2\x80\x99t be undone" : "Can be undone",
             *e->changed ? shown.fonts.note_strong : shown.fonts.note, *e->changed ? warn : quiet,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);

@@ -43,8 +43,9 @@ void vd_button(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, co
 void vd_row(HDC dc, const vd_palette *p, const vd_fonts *f, const RECT *r, const vm_row *row, bool focused);
 
 /* Words with marked codes (see model.h), wrapped to at most `lines` lines and cut with an
- * ellipsis. Each word is drawn by itself, so right-to-left names can't reorder the rest. */
-void vd_marked(HDC dc, const vd_palette *p, const RECT *r, const char *utf8, HFONT font,
+ * ellipsis. Each word is drawn by itself, so right-to-left names can't reorder the rest. Returns
+ * how many lines they took. */
+int vd_marked(HDC dc, const vd_palette *p, const RECT *r, const char *utf8, HFONT font,
                COLORREF colour, int line, int lines);
 
 #endif
