@@ -1,0 +1,61 @@
+namespace vessel
+
+// Two copies of an app must never share a state folder: the second one's recovery could roll back
+// a change the first is still applying.
+
+priv fn second_copy_changes_nothing(log: str, state: str, app: str)
+    needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let first_copy = Server.new(log, state)
+    assert (try first_copy.recover()).is_ok()
+    let second = Server.new(log, state)
+    let refusal: str = ""
+    try {
+        let _ = second.recover()?
+    } catch {
+        ApplyError { message, .. } => refusal = message.clone(),
+    }
+    assert refusal.contains("already running")
+    let r = send(mut second, .Ui, "save", r#"{"path":"a.txt","body":"second"}"#)
+    assert first(r).contains("already running")
+    assert (try second.clear_history()).is_err()
+    assert (try second.undo()).is_err()
+    let kept: str = std.sys.Fs.read_text("$app/a.txt") ?? "?"
+    assert kept == "one"
+    // The first copy is not disturbed.
+    let ok = send(mut first_copy, .Ui, "save", r#"{"path":"a.txt","body":"first"}"#)
+    assert first(ok).contains("\"ok\":true")
+}
+
+test "a second copy of the app gets a clear error and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } { second_copy_changes_nothing("/data/audit.log", "/data/state", "/app") }
+        }
+    }
+}
+
+test "the state folder is locked on a real disk too, and freed by closing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        let tmp = std.test.TempDir.with_prefix("vessel-lock")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path().replace("\\", "/")
+        std.sys.Fs.make_dir_all("$base/app")?
+        std.sys.write_text("$base/app/a.txt", "one")?
+        std.sys.write_text("$base/audit.log", "")?
+        provide { Files(["$base/app"], std.os.target() is .Windows) } {
+            provide { TestApp } {
+                second_copy_changes_nothing("$base/audit.log", "$base/state", "$base/app")
+            }
+        }
+        provide { Files(["$base/app"], std.os.target() is .Windows) } {
+            let again = Server.new("$base/audit.log", "$base/other-state")
+            assert (try again.recover()).is_ok()
+            let blocked = Server.new("$base/audit.log", "$base/other-state")
+            assert (try blocked.recover()).is_err()
+            again.close()
+            assert (try blocked.recover()).is_ok()
+            blocked.close()
+        }
+    }
+}

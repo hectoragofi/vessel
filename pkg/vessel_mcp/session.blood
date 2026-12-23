@@ -1,0 +1,323 @@
+// MCP for one connection. Everything here is hostile input. Both eras of the protocol are
+// answered: the `initialize` handshake (2025-11-25 and 2025-06-18) and the per-request `_meta`
+// of 2026-07-28.
+namespace vessel_mcp
+
+/// The longest message read: the core's largest request and room for the envelope.
+pub const MAX_LINE: u64 = 4_259_840
+/// Calls of one connection that can wait for the owner at once.
+pub const MAX_WAITING: u64 = 4
+priv const MAX_OWNED: u64 = 64
+priv const MODERN: str = "2026-07-28"
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+priv const INSTRUCTIONS: str = "Reads run at once. A change waits for the app's owner to approve it: the call returns an approval id, and vessel_status reports what became of it."
+priv const SERVER_INFO: str = "{\"name\":\"vessel\",\"version\":\"0.1.0\"}"
+
+/// One agent connection. It is who it is by being this connection; its name is only shown.
+pub struct Client {
+    priv initialized: bool = false
+    priv name: str = ""
+    /// The approval ids this connection was given: the only ones it may ask about.
+    priv owned: Vec<str>
+}
+
+pub fn Client.new() -> Client { Client { owned: [] } }
+
+/// What one message led to.
+pub struct Answer {
+    /// The line to send back. Empty for a notification.
+    pub reply: str = ""
+    /// A new approval to show the owner.
+    pub approval: Option<str> = .None
+    /// Messages the core had for the page, such as an approval of its own expiring.
+    pub page: Vec<str>
+}
+
+priv fn done(move reply: str) -> Answer { Answer { reply: move reply, page: [] } }
+
+priv fn error_text(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_string(message)}}}"
+}
+
+priv fn result_text(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+/// A string from a JSON object.
+priv fn text_of(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// A request id as it must be echoed: a string or a whole number.
+priv fn echo_id(node: std.json.DocNode) -> Option<str> {
+    if node.is_str() { return .Some(node.encode()) }
+    if node.is_number() && (node.as_i64().is_some() || node.as_u64().is_some()) { return .Some(node.encode()) }
+    .None
+}
+
+priv fn repeats_a_key(n: std.json.DocNode) -> bool {
+    if n.is_object() {
+        let seen: Set<str> = Set.new()
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            if !seen.insert(f.key_str()) { return true }
+            if repeats_a_key(f.value) { return true }
+        }
+    }
+    if n.is_array() {
+        let elems = n.elems()
+        while elems.next(n) is .Some(e) {
+            if repeats_a_key(e) { return true }
+        }
+    }
+    false
+}
+
+/// An error for the request on `line`, for when it can't be passed on. Nothing for a notification.
+pub fn refusal_for(line: [u8], code: i64, message: str) -> str {
+    let text: str = try { std.text.from_utf8_slice(line)? } catch { std.Malformed { .. } => return error_text("null", -32700, "not UTF-8") }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return error_text("null", -32700, "not valid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() { return error_text("null", -32600, message) }
+    let .Some(node) = root.get("id") else { return "" }
+    let .Some(id) = echo_id(node) else { return error_text("null", -32600, message) }
+    error_text(id, code, message)
+}
+
+/// What is shown as the caller's name: plain characters only, so it can't dress up as anything.
+pub fn clean_name(raw: str) -> str {
+    let out: str = ""
+    for i in 0..raw.len() {
+        if out.len() >= 64 { break }
+        let c = raw.byte(i)
+        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == ' ' || c == '.' || c == '_' || c == '-'
+        if plain { out.push(raw[i..i + 1]) }
+    }
+    let kept: str = out.trim().clone()
+    if kept.is_empty() { "unnamed" } else { kept }
+}
+
+priv fn named(mut client: Client, info: Option<str>) {
+    // The first name stays: approvals are kept under it.
+    if client.name.is_empty() { client.name = clean_name(info ?? "") }
+}
+
+priv fn client_name(holder: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(info) = holder.get(key) else { return .None }
+    text_of(info, "name")
+}
+
+/// How many of this connection's approvals still wait.
+pub fn Client.waiting(client: Client, server: vessel.Server) -> u64 {
+    let caller: vessel.Caller = .Agent { name: client.name.clone() }
+    let n: u64 = 0
+    for id in client.owned {
+        if server.status(caller, id) is .Some(s) {
+            if s.state == .Pending { n += 1 }
+        }
+    }
+    n
+}
+
+/// Ends what this connection left waiting. Answers the ids.
+pub fn Client.leave(client: Client, mut server: vessel.Server) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, vessel.Session } {
+    let caller: vessel.Caller = .Agent { name: client.name.clone() }
+    let out: Vec<str> = []
+    for id in client.owned {
+        if server.status(caller, id) is .Some(s) {
+            if s.state == .Pending {
+                server.withdraw(id)
+                out.push(id.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn tool_result(id: str, modern: bool, text: str, failed: bool) -> str {
+    let kind: str = if modern { "\"resultType\":\"complete\"," } else { "" }
+    result_text(id, "{$kind\"content\":[{\"type\":\"text\",\"text\":${json_string(text)}}],\"isError\":$failed}")
+}
+
+priv fn state_name(s: vessel.State) -> str {
+    match s {
+        .Pending => "pending",
+        .Applied => "applied",
+        .Denied => "denied",
+        .Expired => "expired",
+        .Stale => "stale",
+        .Failed => "failed",
+    }
+}
+
+priv fn status_of(mut client: Client, mut server: vessel.Server, id: str, modern: bool, arguments: std.json.DocNode)
+    -> Answer needs { std.sys.Fs, std.sys.Clock, vessel.Session } {
+    let asked = text_of(arguments, "id")
+    if asked is .None || arguments.len() != 1 {
+        return done(tool_result(id, modern, "bad_args: `id` must be the only argument, a string", true))
+    }
+    let approval: str = asked ?? ""
+    let out = done("")
+    let expired = server.expire()
+    for m in expired.messages { out.page.push(m.clone()) }
+    let caller: vessel.Caller = .Agent { name: client.name.clone() }
+    let found: Option<vessel.Status> = if client.owned.contains(approval) { server.status(caller, approval) } else { .None }
+    let .Some(s) = found else {
+        out.reply = tool_result(id, modern, "not_found: this session has no such approval", true)
+        return out
+    }
+    let text: str = "{\"approval_id\":${json_string(approval)},\"status\":\"${state_name(s.state)}\""
+    if s.state == .Applied { text.push(",\"result\":${s.value}") }
+    if !s.message.is_empty() { text.push(",\"message\":${json_string(s.message)}") }
+    text.push("}")
+    out.reply = tool_result(id, modern, text, false)
+    out
+}
+
+/// Runs a command as this agent and words the core's reply as a tool result.
+priv fn run_tool(mut client: Client, mut server: vessel.Server, tool: str, id: str, modern: bool, args: str)
+    -> Answer needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let request: str = "{\"v\":1,\"id\":\"mcp\",\"cmd\":${json_string(tool)},\"args\":$args}"
+    let response = server.handle(.Agent { name: client.name.clone() }, std.bytes.of_str(request).view_of())
+    let out = done("")
+    let count: u64 = response.messages.len()
+    // The last message answers this call. Earlier ones are the page's.
+    for i in 0..count {
+        if i + 1 < count { out.page.push(response.messages[i].clone()) }
+    }
+    let broken: str = tool_result(id, modern, "failed: the app gave no answer", true)
+    if count == 0 {
+        out.reply = broken
+        return out
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(response.messages[count - 1])?
+    } catch {
+        std.json.Bad { .. } => {
+            out.reply = broken.clone()
+            return out
+        }
+    }
+    let root = doc.root()
+    if root.get("value") is .Some(value) {
+        out.reply = tool_result(id, modern, value.encode(), false)
+        return out
+    }
+    let .Some(error) = root.get("error") else {
+        out.reply = broken
+        return out
+    }
+    let code: str = text_of(error, "code") ?? "failed"
+    let message: str = text_of(error, "message") ?? ""
+    if response.approval is .Some(approval) {
+        if client.owned.len() >= MAX_OWNED { let _ = try client.owned.remove(0) }
+        client.owned.push(approval.clone())
+        out.approval = .Some(approval.clone())
+        let prefix: str = "approval $approval: "
+        let summary: str = if message.starts_with(prefix) { message[prefix.len()..message.len()].clone() } else { message.clone() }
+        out.reply = tool_result(id, modern, "{\"status\":\"needs_approval\",\"approval_id\":${json_string(approval)},\"summary\":${json_string(summary)},\"next\":\"Nothing has changed. Call vessel_status with this id.\"}", false)
+        return out
+    }
+    out.reply = tool_result(id, modern, "$code: $message", true)
+    out
+}
+
+priv fn call(mut client: Client, mut server: vessel.Server, tools: [Tool], id: str, modern: bool,
+    params: std.json.DocNode, may_wait: bool)
+    -> Answer needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let .Some(name) = text_of(params, "name") else { return done(error_text(id, -32602, "`name` must be a string")) }
+    let empty: std.json.Doc = try { std.json.Doc.parse("{}")? } catch { std.json.Bad { .. } => return done(error_text(id, -32603, "internal error")) }
+    let arguments: std.json.DocNode = params.get("arguments") ?? empty.root()
+    if !arguments.is_object() { return done(error_text(id, -32602, "`arguments` must be an object")) }
+    if name == STATUS_TOOL { return status_of(mut client, mut server, id, modern, arguments) }
+    for t in tools {
+        if t.name != name { continue }
+        if !t.read_only && (!may_wait || client.waiting(server) >= MAX_WAITING) {
+            return done(tool_result(id, modern, "failed: too many calls are waiting for approval", true))
+        }
+        return run_tool(mut client, mut server, t.command, id, modern, arguments.encode())
+    }
+    done(error_text(id, -32602, "Unknown tool: $name"))
+}
+
+priv fn list(tools: [Tool], id: str, modern: bool) -> str {
+    let entries: Vec<str> = []
+    for t in tools { entries.push(t.listing.clone()) }
+    entries.push(status_listing())
+    let extra: str = if modern { "\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"private\"," } else { "" }
+    result_text(id, "{$extra\"tools\":[${std.text.join(entries, ",")}]}")
+}
+
+priv fn initialize(mut client: Client, id: str, params: std.json.DocNode) -> str {
+    if client.initialized { return error_text(id, -32600, "already initialized") }
+    let asked: str = text_of(params, "protocolVersion") ?? ""
+    let version: str = if asked == "2025-06-18" { asked } else { "2025-11-25" }
+    client.initialized = true
+    named(mut client, client_name(params, "clientInfo"))
+    result_text(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$SERVER_INFO,\"instructions\":${json_string(INSTRUCTIONS)}}")
+}
+
+/// Answers one line. `may_wait` is false when the app has enough agent calls waiting already.
+pub fn Client.message(mut client: Client, mut server: vessel.Server, tools: [Tool], line: [u8], may_wait: bool)
+    -> Answer needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    if line.len() > MAX_LINE { return done(error_text("null", -32600, "the message is too large")) }
+    let text: str = try { std.text.from_utf8_slice(line)? } catch { std.Malformed { .. } => return done(error_text("null", -32700, "not UTF-8")) }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes_with(std.bytes.of_str(text).view_of(), std.json.ParseOptions { max_depth: 64, surrogates: .Reject })?
+    } catch {
+        std.json.Bad { .. } => return done(error_text("null", -32700, "not valid JSON")),
+    }
+    let root = doc.root()
+    if root.is_array() { return done(error_text("null", -32600, "batches are not supported")) }
+    if !root.is_object() || repeats_a_key(root) { return done(error_text("null", -32600, "not a request")) }
+    let method: Option<str> = text_of(root, "method")
+    // A reply to a request: the server sends none, so there is nothing to match it to.
+    if root.get("method") is .None && (root.get("result").is_some() || root.get("error").is_some()) { return done("") }
+    let id: str = ""
+    if root.get("id") is .Some(node) {
+        let .Some(echoed) = echo_id(node) else { return done(error_text("null", -32600, "`id` must be a string or a whole number")) }
+        id = echoed.clone()
+    }
+    let version: str = text_of(root, "jsonrpc") ?? ""
+    if version != "2.0" || method is .None {
+        return done(error_text(if id.is_empty() { "null" } else { id }, -32600, "not a JSON-RPC 2.0 request"))
+    }
+    let name: str = method ?? ""
+    // A notification gets no reply and does nothing: a call without an id is never run.
+    if id.is_empty() { return done("") }
+    let empty: std.json.Doc = try { std.json.Doc.parse("{}")? } catch { std.json.Bad { .. } => return done(error_text(id, -32603, "internal error")) }
+    let params: std.json.DocNode = root.get("params") ?? empty.root()
+    if !params.is_object() { return done(error_text(id, -32602, "`params` must be an object")) }
+
+    let modern: bool = false
+    if params.get("_meta") is .Some(meta) {
+        if text_of(meta, META_VERSION) is .Some(asked) {
+            if asked != MODERN {
+                return done("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"$MODERN\",\"2025-11-25\",\"2025-06-18\"],\"requested\":${json_string(asked)}}}}")
+            }
+            modern = true
+            named(mut client, client_name(meta, META_CLIENT))
+        }
+    }
+    if name == "ping" { return done(result_text(id, "{}")) }
+    if !modern {
+        if name == "initialize" { return done(initialize(mut client, id, params)) }
+        if !client.initialized { return done(error_text(id, -32600, "not initialized")) }
+    }
+    if name == "server/discover" && modern {
+        return done(result_text(id, "{\"resultType\":\"complete\",\"supportedVersions\":[\"$MODERN\"],\"capabilities\":{\"tools\":{}},\"instructions\":${json_string(INSTRUCTIONS)},\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SERVER_INFO}}"))
+    }
+    if name == "tools/list" { return done(list(tools, id, modern)) }
+    if name == "tools/call" { return call(mut client, mut server, tools, id, modern, params, may_wait) }
+    done(error_text(id, -32601, "method not found"))
+}

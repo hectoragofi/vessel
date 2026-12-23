@@ -1,0 +1,18 @@
+// The test app's commands: a package with no capabilities.
+namespace notes
+
+@derive(vessel.Command)
+pub fn load(path: str) -> str needs { vessel.ReadFiles } fails { vessel.FileError } {
+    vessel.read_text(path)?
+}
+
+@derive(vessel.Command)
+pub fn save(path: str, body: str) -> bool needs { vessel.WriteFiles } fails { vessel.FileError } {
+    vessel.write_text(path, body)?
+    true
+}
+
+@derive(vessel.Danger)
+pub fn wipe(path: str) needs { vessel.WriteFiles } fails { vessel.FileError } {
+    vessel.WriteFiles.remove(path)?
+}

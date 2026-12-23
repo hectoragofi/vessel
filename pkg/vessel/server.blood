@@ -84,6 +84,8 @@ pub struct Server {
     priv done: Vec<Finished>
     priv undo_limit: u64 = MAX_UNDO_BYTES
     priv next: u64 = 1
+    /// The descriptor holding the state folder's lock, once this copy has it.
+    priv held: Option<i32> = .None
 }
 
 /// `log` is the audit log file and `state` a folder for the history, both outside the app's
@@ -92,9 +94,53 @@ pub fn Server.new(log: str, state: str) -> Server {
     Server { log: log.clone(), state: state.clone(), pending: [], done: [] }
 }
 
+/// The state folder, as given to [[vessel.Server.new]]. The agent channel keeps its files there.
+pub fn Server.state_folder(server: Server) -> str { server.state.clone() }
+
 /// Lowers how many bytes of history the undo list may hold.
 pub fn Server.limit_undo(mut server: Server, bytes: u64) {
     server.undo_limit = bytes
+}
+
+/// Takes the state folder for this copy of the app, and keeps it until [[vessel.Server.close]] or
+/// the end of the process, however it ends. A second copy would roll back a change the first is
+/// still applying, so everything that touches files asks for this first.
+pub fn Server.claim(mut server: Server) needs { std.sys.Fs, Session } fails { ApplyError } {
+    if server.held is .Some(_) { return }
+    open_app()
+    let folder = history_folder(server.state)?
+    // A browser build has one copy and no file locks.
+    if std.os.target() is .Wasm { return }
+    let busy: bool = false
+    try {
+        let fd = std.sys.Fs.open("${parent_of(folder)}/lock", std.sys.OpenHow.ReadWriteCreate)?
+        try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            server.held = .Some(std.os.into_raw(move fd))
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                busy = kind is .WouldBlock
+                let _ = try std.sys.Fs.close(move fd)
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail ApplyError { code: .Failed, message: "the state folder can't be locked, so nothing was changed" },
+    }
+    if server.held is .None {
+        let message: str = if busy {
+            "another copy of this app is already running, so nothing was changed"
+        } else {
+            "the state folder can't be locked, so nothing was changed"
+        }
+        fail ApplyError { code: .Failed, message }
+    }
+}
+
+/// Gives the state folder up. The end of the process does the same.
+pub fn Server.close(mut server: Server) needs { std.sys.Fs } {
+    if std.mem.replace(mut server.held, .None) is .Some(raw) {
+        let _ = try std.sys.Fs.close(std.os.from_raw(raw))
+    }
 }
 
 /// What [[vessel.Server.recover]] found.
@@ -153,6 +199,7 @@ pub fn Server.recover(mut server: Server)
     if (try Session.locate(".")).is_err() {
         fail ApplyError { code: .OutsideScope, message: "the app folder is missing" }
     }
+    server.claim()?
     let folder = history_folder(server.state)?
     let found: Recovery = Recovery { left_alone: [], damaged: [], failed: [] }
     // Half-written history files. Their change sets never began.
@@ -218,6 +265,7 @@ priv fn settled(server: Server) -> str needs { std.sys.Fs, Session } fails { App
 pub fn Server.clear_history(mut server: Server)
     needs { std.sys.Fs, Session } fails { ApplyError } {
     open_app()
+    server.claim()?
     let folder = settled(server)?
     for ending in [".done", ".conflict", ".damaged"] {
         for name in names_ending(folder, ending)? {
@@ -356,6 +404,7 @@ priv fn replace(server: Server, folder: str, command: str, changes: [Change], ke
 priv fn commit(mut server: Server, caller: str, command: str, move changes: Vec<Change>, moves: [Moved],
     reads: [Seen], keep: Keep) needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
     open_app()
+    server.claim()?
     let folder = settled(server)?
     if !logged(server.log, actor(caller, command), "applying", changes.view_of(), moves) {
         fail ApplyError { code: .Failed, message: "the audit log can't be written, so nothing was changed" }
@@ -648,16 +697,50 @@ pub fn Server.status(server: Server, caller: Caller, id: str) -> Option<Status> 
     .None
 }
 
-/// Takes back the newest agent change set that is still in the history, unless one of its files
-/// changed since. A refused undo keeps the entry. There is no protocol message for it.
-pub fn Server.undo(mut server: Server)
-    -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+/// One change set that can be taken back, for the owner's view.
+pub struct UndoEntry {
+    pub id: str
+    /// Seconds since 1970.
+    pub time: u64
+    pub command: str
+    /// From the app's folder, safe to show as plain text.
+    pub paths: Vec<str>
+}
+
+/// The folder the history is in, for reading or changing the undo list.
+priv fn undo_folder(mut server: Server) -> str needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
     open_app()
+    server.claim()?
     let folder = settled(server)?
     prune(folder, server.undo_limit)?
+    folder
+}
+
+/// The agent change sets that can be undone, newest first. For the owner: there is no protocol
+/// message for it.
+pub fn Server.undo_list(mut server: Server)
+    -> Vec<UndoEntry> needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    let folder = undo_folder(mut server)?
     let done = names_ending(folder, ".done")?
-    if done.is_empty() { fail ApplyError { code: .Failed, message: "there is nothing to undo" } }
-    let name = done[done.len() - 1].clone()
+    let out: Vec<UndoEntry> = []
+    for i in 0..done.len() {
+        let name = done[done.len() - 1 - i].clone()
+        let .Ready(h) = load("$folder/$name") else { continue }
+        let paths: Vec<str> = []
+        for r in h.records { paths.push(visible_line(Session.relative(r.path))) }
+        out.push(UndoEntry {
+            id: name.replace(".done", ""),
+            time: seconds_of(name),
+            command: visible_line(h.command),
+            paths: move paths,
+        })
+    }
+    out
+}
+
+/// Takes back the change set in the history file `name`.
+priv fn take_back(mut server: Server, folder: str, name: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
     let h: History = match load("$folder/$name") {
         .Ready(history) => history,
         .Unavailable => fail ApplyError { code: .Failed, message: "the history can't be read, so nothing was changed" },
@@ -677,6 +760,42 @@ pub fn Server.undo(mut server: Server)
         back.push(Change { path: r.path.clone(), before: move now, after: r.old.clone() })
     }
     let event = changed_event(back.view_of())
-    commit(mut server, "owner", "vessel.undo", move back, [], [], .Undo(name))?
+    commit(mut server, "owner", "vessel.undo", move back, [], [], .Undo(name.clone()))?
     reply(move event)
+}
+
+/// Takes back the newest agent change set that is still in the history, unless one of its files
+/// changed since. A refused undo keeps the entry. There is no protocol message for it.
+pub fn Server.undo(mut server: Server)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    let folder = undo_folder(mut server)?
+    let done = names_ending(folder, ".done")?
+    if done.is_empty() { fail ApplyError { code: .Failed, message: "there is nothing to undo" } }
+    take_back(mut server, folder, done[done.len() - 1])?
+}
+
+/// [[vessel.Server.undo]] for the entry [[vessel.Server.undo_list]] calls `id`, which need not be
+/// the newest. It is refused with `stale` in the same way.
+pub fn Server.undo_entry(mut server: Server, id: str)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    let folder = undo_folder(mut server)?
+    // `id` is only compared with the names that are there, never made into a path.
+    for name in names_ending(folder, ".done")? {
+        if name == "$id.done" { return take_back(mut server, folder, name.clone())? }
+    }
+    fail ApplyError { code: .NotFound, message: "there is no such entry to undo" }
+}
+
+/// Ends a waiting approval because the one who asked is gone. The page's and unknown ids are left
+/// alone. No protocol message reaches this.
+pub fn Server.withdraw(mut server: Server, id: str) needs { std.sys.Fs, std.sys.Clock, Session } {
+    for i in 0..server.pending.len() {
+        if server.pending[i].id != id || server.pending[i].caller is .Ui { continue }
+        if take_pending(mut server, id) is .Some(a) {
+            let who = a.caller.text()
+            let _ = logged(server.log, actor(who, a.command), "withdrawn", a.changes.view_of(), a.moves.view_of())
+            remember(mut server, a.id, who, Status { state: .Denied, value: "", message: "the agent disconnected" })
+        }
+        return
+    }
 }

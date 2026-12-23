@@ -5,16 +5,20 @@ namespace vessel
 priv fn change_as_agent(cmd: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
     let server = Server.new("/data/audit.log", "/data/state")
     if send(mut server, bot(), cmd, "{}").approval is .Some(id) { let _ = server.answer(id, true) }
+    // The process ends here, which frees the state folder.
+    server.close()
 }
 
 priv fn undo_after_restart() -> str needs { std.sys.Fs, std.sys.Clock, Session } {
     let server = Server.new("/data/audit.log", "/data/state")
-    try {
+    let outcome: str = try {
         let _ = server.undo()?
         "ok"
     } catch {
         ApplyError { code, .. } => code.text(),
     }
+    server.close()
+    outcome
 }
 
 test "undo survives a restart" {

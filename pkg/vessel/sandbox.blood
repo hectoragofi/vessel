@@ -94,7 +94,7 @@ priv fn new_box(move roots: Vec<str>, insensitive: bool) -> std.sync.Shared<std.
 /// Records why the call is refused and answers the error the command sees.
 priv fn refuse(mut s: Box_, code: ErrorCode, message: str, path: str) -> std.sys.IoError {
     if s.violation.is_none() {
-        s.violation = .Some(Violation { code, message: "$message: $path" })
+        s.violation = .Some(Violation { code, message: "$message: ${shown_path(s, path)}" })
     }
     std.sys.io(std.sys.IoKind.Denied, path)
 }
@@ -502,8 +502,9 @@ priv fn file_error(s: Box_, e: std.sys.IoError) -> FileError {
     if e.kind is .Denied {
         if s.violation is .Some(v) { return FileError { code: v.code, message: v.message.clone() } }
     }
-    if e.kind is .NotFound { return FileError { code: .NotFound, message: "no such file: ${e.path}" } }
-    FileError { message: "${e}" }
+    let shown: str = shown_path(s, e.path)
+    if e.kind is .NotFound { return FileError { code: .NotFound, message: "no such file: $shown" } }
+    FileError { message: "${std.sys.io(e.kind, shown)}" }
 }
 
 priv fn open_call(mut s: Box_, path: str) fails { std.sys.IoError } {

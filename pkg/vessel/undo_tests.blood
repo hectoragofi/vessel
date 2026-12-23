@@ -115,3 +115,55 @@ test "the undo list is limited in bytes and drops the oldest first" {
         }
     }
 }
+
+test "an older entry can be undone when the newest is stale" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                agent(mut server, "save", r#"{"path":"a.txt","body":"v1"}"#)
+                agent(mut server, "save", r#"{"path":"c.txt","body":"v2"}"#)
+                put_disk("/app/c.txt", "mine")?
+                assert undone(mut server) == "stale"
+                let list = server.undo_list()?
+                assert list.len() == 2
+                assert list[0].command == "save" && list[0].paths.len() == 1 && list[0].paths[0] == "c.txt"
+                assert list[1].paths[0] == "a.txt" && list[0].id != list[1].id
+                let newest = list[0].id.clone()
+                let older = list[1].id.clone()
+                for id in ["", "nope", "../audit.log", "$older.done"] {
+                    assert (try server.undo_entry(id)).is_err()
+                }
+                let r = server.undo_entry(older)?
+                assert first(r).contains("vessel.changed")
+                assert disk("/app/a.txt") == "one" && disk("/app/c.txt") == "mine"
+                assert server.undo_list()?.len() == 1
+                let refused: str = ""
+                try {
+                    let _ = server.undo_entry(newest)?
+                } catch {
+                    ApplyError { code, .. } => refused = code.text(),
+                }
+                assert refused == "stale" && disk("/app/c.txt") == "mine"
+                assert (try server.undo_entry(older)).is_err()
+            }
+        }
+    }
+}
+
+test "undo has no protocol message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                agent(mut server, "save", r#"{"path":"a.txt","body":"v1"}"#)
+                for cmd in ["vessel.undo", "vessel.undo_list", "vessel.undo_entry", "undo"] {
+                    assert first(send(mut server, .Ui, cmd, "{}")).contains("unknown_command")
+                }
+                assert disk("/app/a.txt") == "v1"
+            }
+        }
+    }
+}

@@ -201,6 +201,33 @@ priv fn below_root(s: Box_, path: str) -> str {
     path.clone()
 }
 
+/// A path as a caller may be told it: from the app's folder. An absolute path would give away the
+/// owner's user name, so one that isn't inside the app is not repeated at all.
+priv fn shown_path(s: Box_, path: str) -> str {
+    let p = path.replace("\\", "/")
+    if !p.starts_with("/") && !has_drive(p) { return p }
+    let parts = names_of(p)
+    for root in s.roots {
+        if has_drive(root) != has_drive(p) || p.starts_with("//") != root.starts_with("//") { continue }
+        let base = names_of(root)
+        if base.len() > parts.len() { continue }
+        let same: bool = true
+        for i in 0..base.len() {
+            if key_of(s, base[i]) != key_of(s, parts[i]) { same = false }
+        }
+        if !same { continue }
+        let rest: Vec<str> = []
+        for i in base.len()..parts.len() {
+            if parts[i] == ".." { return OUTSIDE.clone() }
+            rest.push(parts[i].clone())
+        }
+        return if rest.is_empty() { "." } else { std.text.join(rest, "/") }
+    }
+    OUTSIDE.clone()
+}
+
+priv const OUTSIDE: str = "a path outside the app's folder"
+
 /// Which file a path is, where the disk can say.
 priv fn identity(path: str) -> Option<str> needs { std.sys.Fs } {
     try {

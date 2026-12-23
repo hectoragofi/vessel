@@ -1,0 +1,86 @@
+// The test app. `app.exe serve <folder>` runs it, `app.exe --mcp <folder>` is the bridge. In place
+// of the approval window it reads `<folder>/answers/<id>`, which holds `yes` or `no`.
+namespace app
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn serve(mut server: vessel.Server, dir: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, vessel.Session, vessel.App } {
+    try {
+        let _ = server.recover()?
+    } catch {
+        vessel.ApplyError { message, .. } => {
+            say("refused $message")
+            return
+        }
+    }
+    let endpoint: vessel_mcp.Endpoint = try {
+        vessel_mcp.Endpoint.open(mut server)?
+    } catch {
+        vessel_mcp.Setup { message } => {
+            say("refused $message")
+            return
+        }
+    }
+    say("ready")
+    let waiting: Vec<str> = []
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 300_000_000_000 && !there("$dir/quit") {
+        let polled = endpoint.poll(mut server)
+        for id in polled.approvals {
+            if server.approval(id) is .Some(view) { say("ask $id ${view.caller} ${view.command}") }
+            waiting.push(id.clone())
+        }
+        for id in polled.withdrawn { say("withdrawn $id") }
+        let still: Vec<str> = []
+        for id in waiting {
+            let file: str = "$dir/answers/$id"
+            if !there(file) {
+                still.push(id.clone())
+                continue
+            }
+            let text: str = try {
+                std.sys.Fs.read_text(file)?
+            } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            // Written in one piece by the test, but a half written file is looked at again.
+            if !text.ends_with("\n") {
+                still.push(id.clone())
+                continue
+            }
+            let _ = server.answer(id, text == "yes\n")
+            say("answered $id")
+        }
+        waiting = move still
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let _ = endpoint.close(mut server)
+    server.close()
+    say("stopped")
+}
+
+pub fn main() -> u8 {
+    let status: u8 = 0
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode: str = args[0].clone()
+        let dir: str = args[1].clone()
+        if mode == "--mcp" {
+            status = vessel_mcp.bridge("$dir/state")
+        } else {
+            provide { vessel.Files(["$dir/data"], true) } {
+                provide { notes.App } {
+                    let server = vessel.Server.new("$dir/audit.log", "$dir/state")
+                    serve(mut server, dir)
+                }
+            }
+        }
+    }
+    status
+}

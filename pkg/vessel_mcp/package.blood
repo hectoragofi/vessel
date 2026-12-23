@@ -1,0 +1,9 @@
+/// Agent access to a Vessel app: MCP over a loopback socket, and the `--mcp` stdio bridge to it.
+/// Pure Blood, no FFI.
+Package {
+    name: "vessel_mcp"
+    src: "."
+    caps: [.Fs, .Net, .Random, .Clock, .Stdio]
+    test_caps: [.Fs, .Net, .Random, .Clock, .Stdio, .Env, .Process]
+    deps: [Dep { name: "vessel", caps: [.Fs, .Clock] }]
+}

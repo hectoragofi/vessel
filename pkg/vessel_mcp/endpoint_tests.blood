@@ -1,0 +1,164 @@
+// The channel over real loopback sockets and a real state folder.
+namespace vessel_mcp
+
+priv fn address(state: str) -> Address needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("$state/$ENDPOINT_FILE") ?? ""
+    read_address(text) ?? Address { port: 0, key: [] }
+}
+
+priv fn dial(port: u16) -> Link needs { std.sys.Net } {
+    let link: Link = Link { input: std.bytes.Bytes.new() }
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let switched = try std.sys.Net.set_nonblocking(fd, true)
+        link.fd = std.os.into_raw(move fd)
+        link.lost = switched.is_err()
+    } catch {
+        std.sys.IoError { .. } => link.lost = true,
+    }
+    assert !link.lost
+    link
+}
+
+/// Polls the app until a line comes back, or a second passes. `""` when there is none, `closed`
+/// when the app ended the connection.
+priv fn turn(mut endpoint: Endpoint, mut server: vessel.Server, mut link: Link, line: str, mut approvals: Vec<str>)
+    -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    if !line.is_empty() { let _ = send_line(link.fd, std.bytes.of_str(line).view_of()) }
+    for i in 0..200 {
+        let polled = endpoint.poll(mut server)
+        for id in polled.approvals { approvals.push(id.clone()) }
+        if take_line(mut link.input) is .Some(got) {
+            return text_or_empty(got.view_of())
+        }
+        let fd = std.os.from_raw(link.fd)
+        let closed: bool = false
+        try {
+            closed = std.sys.Net.recv_upto(fd, mut link.input, 65_536)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => closed = !(kind is .WouldBlock),
+        }
+        let _ = std.os.into_raw(move fd)
+        if closed { return "closed" }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+/// A connection that has proved it knows the secret and said hello as `bot`.
+priv fn agent(mut endpoint: Endpoint, mut server: vessel.Server, key: [u8], mut approvals: Vec<str>)
+    -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    let link = dial(endpoint.port)
+    let nonce: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    let parts = turn(mut endpoint, mut server, mut link, "hello $nonce", mut approvals).split(" ")
+    assert parts.len() == 3 && parts[1] == proof(key, "app", nonce)
+    assert turn(mut endpoint, mut server, mut link, proof(key, "bridge", parts[2]), mut approvals) == "ready"
+    let init: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"bot","version":"1"}}}"#
+    assert turn(mut endpoint, mut server, mut link, init, mut approvals).contains("protocolVersion")
+    link
+}
+
+priv const SAVE: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"notes-save\",\"arguments\":{\"path\":\"a.md\",\"body\":\"new\"}}}"
+
+priv fn channel(mut server: vessel.Server, base: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    let endpoint: Endpoint = try {
+        Endpoint.open(mut server)?
+    } catch {
+        Setup { message } => {
+            let _ = dbg(message.clone())
+            assert false
+            return
+        }
+    }
+    let where = address("$base/state")
+    assert where.port == endpoint.port && where.key.len() == 32
+
+    // A second copy of the app can't take the channel over.
+    let second = vessel.Server.new("$base/audit.log", "$base/state")
+    assert (try Endpoint.open(mut second)).is_err()
+    assert address("$base/state").port == endpoint.port
+
+    let approvals: Vec<str> = []
+    // Anything but a proof ends the connection, and nothing is run.
+    for first_line in [SAVE, "GET / HTTP/1.1", "hello short"] {
+        let link = dial(endpoint.port)
+        assert turn(mut endpoint, mut server, mut link, first_line, mut approvals) == "closed"
+        drop_link(mut link)
+    }
+    let guess = dial(endpoint.port)
+    let nonce: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    assert turn(mut endpoint, mut server, mut guess, "hello $nonce", mut approvals).starts_with("vessel ")
+    assert turn(mut endpoint, mut server, mut guess, nonce, mut approvals) == "closed"
+    drop_link(mut guess)
+    let long = dial(endpoint.port)
+    let filler: str = ""
+    while filler.len() < 1000 { filler.push("aaaaaaaaaa") }
+    assert turn(mut endpoint, mut server, mut long, filler, mut approvals) == "closed"
+    drop_link(mut long)
+    assert approvals.is_empty()
+
+    // Strangers who say nothing don't keep a real agent out.
+    let idle: Vec<i32> = []
+    for i in 0..MAX_CONNECTIONS {
+        let link = dial(endpoint.port)
+        idle.push(link.fd)
+        let _ = endpoint.poll(mut server)
+    }
+    let real = agent(mut endpoint, mut server, where.key.view_of(), mut approvals)
+    for fd in idle { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+    // Very many requests are each answered, in order.
+    for i in 0..100 {
+        let _ = send_line(real.fd, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"ping\"}").view_of())
+    }
+    for i in 0..100 {
+        assert turn(mut endpoint, mut server, mut real, "", mut approvals) == "{\"jsonrpc\":\"2.0\",\"id\":$i,\"result\":{}}"
+    }
+
+    // A disconnect with a call waiting withdraws it.
+    assert turn(mut endpoint, mut server, mut real, SAVE, mut approvals).contains("needs_approval")
+    assert approvals.len() == 1 && server.approval(approvals[0]).is_some()
+    drop_link(mut real)
+    let withdrawn: Vec<str> = []
+    for i in 0..100 {
+        for id in endpoint.poll(mut server).withdrawn { withdrawn.push(id.clone()) }
+        if !withdrawn.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert withdrawn.len() == 1 && server.approval(approvals[0]) is .None
+    let _ = server.answer(approvals[0], true)
+    let kept: str = std.sys.Fs.read_text("$base/app/a.md") ?? ""
+    assert kept == "old"
+
+    // Half a message and gone: nothing happens.
+    let half = agent(mut endpoint, mut server, where.key.view_of(), mut approvals)
+    let fd = std.os.from_raw(half.fd)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("{\"jsonrpc\":").view_of())
+    let _ = std.os.into_raw(move fd)
+    let _ = endpoint.poll(mut server)
+    drop_link(mut half)
+    for i in 0..20 { let _ = endpoint.poll(mut server) }
+
+    let _ = endpoint.close(mut server)
+    let left: bool = std.sys.Fs.exists("$base/state/$ENDPOINT_FILE") ?? true
+    assert !left
+}
+
+test "the channel lets in only who knows the secret and survives rough clients" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("vessel-mcp")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path().replace("\\", "/")
+        std.sys.Fs.make_dir_all("$base/app")?
+        std.sys.write_text("$base/app/a.md", "old")?
+        std.sys.write_text("$base/audit.log", "")?
+        provide { vessel.Files(["$base/app"], std.os.target() is .Windows) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("$base/audit.log", "$base/state")
+                channel(mut server, base)
+                server.close()
+            }
+        }
+    }
+}

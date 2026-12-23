@@ -1,1 +1,1 @@
-Workspace { members: ["pkg/vessel", "cli"] }
+Workspace { members: ["pkg/vessel", "pkg/vessel_mcp", "cli"] }

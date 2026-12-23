@@ -161,6 +161,7 @@ test "a crash and a hard link on a real Windows folder" {
                         provide { TestApp } {
                             let server = Server.new("$base/audit.log", "$base/state")
                             let _ = send(mut server, .Ui, "shuffle", "{}")
+                            server.close()
                         }
                     }
                 }
@@ -170,6 +171,7 @@ test "a crash and a hard link on a real Windows folder" {
                     let r = server.recover()?
                     assert r.failed.is_empty() && r.left_alone.is_empty() && r.damaged.is_empty()
                     assert snapshot(app)? == before
+                    server.close()
                 }
             }
             assert stopped > 0

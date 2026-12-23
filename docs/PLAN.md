@@ -29,14 +29,19 @@ Update this section only with results that were actually run.
 - 23 Dec 2026, `@derive(vessel.Command)` and `vessel gen`: `cli/tests/run.sh` gives 58 ok and 0 failures against
   that core, including an agent's save that waits for approval. All rerun by the manager.
 
-Open: a second copy of an app must not share the state folder (nothing locks it yet), and error messages show
-full disk paths to agents.
+- 23 Dec 2026, agent access: 76 core and 12 `vessel_mcp` tests pass. Official MCP clients pass 38 checks against a
+  test app with an automatic yes or no. Real crash test: 60 kills, and every file was whole after recovery.
+  Rerun by the manager. No kill happened to land after a change was finished, so only the simulated tests cover that.
+
+Open: the approval window isn't connected yet. Reads by an agent aren't limited in number, so they can grow the
+audit log without end.
 
 ## Layout
 
 | Folder | Holds | Rules |
 |---|---|---|
-| `pkg/vessel/` | Core: protocol, commands, gate, overlay, audit log, MCP | Pure Blood. No FFI. Must build for Windows and wasm32 |
+| `pkg/vessel/` | Core: protocol, commands, gate, overlay, history, audit log | Pure Blood. No FFI. Must build for Windows and wasm32 |
+| `pkg/vessel_mcp/` | Agent access: the endpoint in the app and the `--mcp` bridge | Pure Blood. No FFI. Never approves anything |
 | `pkg/vessel_win/` | Windows host: window, WebView2, approval dialog | The only place with C. No policy decisions here |
 | `js/` | `@vessel/api`: typed `invoke`, events, transports | TypeScript, no runtime dependencies |
 | `cli/` | `vessel new`, `dev`, `build`, `share`, `check`, `permissions` | Blood |
@@ -176,9 +181,22 @@ More known limits, also for the README:
 
 ## Agent access
 
-`notes.exe --mcp` serves MCP over stdio. Each command becomes one tool with a JSON schema and its risk.
-A rehearsed call returns `needs_approval` with a summary of the changes, and the dialog opens for the
-owner. The agent gets the result through a `vessel_status` tool.
+`notes.exe --mcp` is a thin bridge. It speaks MCP over stdio and passes messages to the app that is already
+running. If the app isn't running it says so. Only the running app touches files, and only one copy can run at a
+time, because it holds a lock in the state folder.
+
+- **Channel:** a loopback socket. Both ends prove they know a random secret, new at each start, which is stored in the
+  state folder and never sent. So the state folder must be inside the owner's profile, such as `%LOCALAPPDATA%`.
+- **Tools:** `notes.save` becomes the tool `notes-save`, with its JSON schema and risk. `vessel_status` is the only
+  other tool. Nothing in MCP can approve, undo, clear history or show another agent's work.
+- **Writes** return `needs_approval` with an id and a summary. `vessel_status` reports what became of it.
+- **Leaving:** when an agent disconnects, its waiting changes are withdrawn.
+- **Limits:** 8 connections, and 4 waiting calls per connection.
+
+Another program running as the same Windows user can read the secret and connect as an agent. It still can't
+approve through the channel, but it could already change the owner's files directly.
+
+The owner can list and undo single agent changes by id. That is not in the protocol either.
 
 ## Steps
 

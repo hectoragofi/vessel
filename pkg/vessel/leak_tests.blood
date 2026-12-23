@@ -1,0 +1,85 @@
+namespace vessel
+
+// Nothing an agent or the page is told may hold an absolute path: it names the owner.
+
+priv fn clean(text: str) -> bool {
+    !text.contains("/home") && !text.contains("bob") && !text.contains("/data")
+}
+
+priv fn told(mut server: Server, cmd: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let out: str = ""
+    for m in send(mut server, bot(), cmd, args).messages { out.push(m) }
+    out
+}
+
+test "errors name paths from the app's folder, never from the disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/home/bob/app/sub")?
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/home/bob/app/a.txt", "one")?
+        std.sys.write_text("/data/audit.log", "")?
+        provide { Files(["/home/bob/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let cases: Vec<str> = [
+                    "read|missing.txt|missing.txt",
+                    "read|sub|sub",
+                    "read|/home/bob/app/gone.txt|gone.txt",
+                    "read|/home/bob/other.txt|outside",
+                    "read|/home/bob/app/../x|outside",
+                    "read|C:/Users/bob/x|outside",
+                    r"read|\\bob\share\x|outside",
+                    "save|.|the app folder itself",
+                    "save|sub|sub",
+                    "save|no/such/dir.txt|dir.txt",
+                ]
+                for case in cases {
+                    let parts = case.split("|")
+                    let path = parts[1].replace("\\", "\\\\")
+                    let args = if parts[0] == "read" {
+                        "{\"path\":\"$path\"}"
+                    } else {
+                        "{\"path\":\"$path\",\"body\":\"x\"}"
+                    }
+                    let got = told(mut server, parts[0], args)
+                    if !(got.contains("\"ok\":false") && got.contains(parts[2])) { let _ = dbg(got.clone()) }
+                    assert got.contains("\"ok\":false") && got.contains(parts[2])
+                    if !(clean(got)) { let _ = dbg(got.clone()) }
+                    assert clean(got)
+                }
+            }
+        }
+        provide { Files(["/home/bob/gone"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let got = told(mut server, "read", r#"{"path":"a.txt"}"#)
+                if !(got.contains("\"ok\":false") && clean(got)) { let _ = dbg(got.clone()) }
+                assert got.contains("\"ok\":false") && clean(got)
+            }
+        }
+    }
+}
+
+priv fn stale_message() -> str needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    let .Some(id) = send(mut server, bot(), "shuffle", "{}").approval else { return "no approval" }
+    let _ = server.answer(id, true)
+    let .Some(s) = server.status(bot(), id) else { return "no status" }
+    assert s.state == .Stale
+    s.message.clone()
+}
+
+test "a failure while applying names no disk path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Meddle("temp", "/app/a.txt", "theirs") } {
+            provide { Files(["/app"], false) } {
+                provide { TestApp } {
+                    let message = stale_message()
+                    let _ = dbg(message.clone())
+                    assert message.contains("a.txt") && !message.contains("/app")
+                }
+            }
+        }
+    }
+}

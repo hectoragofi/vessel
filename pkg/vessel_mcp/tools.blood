@@ -1,0 +1,94 @@
+// Commands as MCP tools.
+namespace vessel_mcp
+
+/// The one tool that is not a command.
+pub const STATUS_TOOL: str = "vessel_status"
+/// The longest tool name MCP clients are known to accept.
+pub const MAX_TOOL_NAME: u64 = 64
+
+/// Why the agent channel can't start.
+pub struct Setup {
+    pub message: str
+}
+
+pub struct Tool {
+    /// The MCP name: the command's with `.` written `-`, which no Blood name can hold.
+    pub name: str
+    pub command: str
+    pub read_only: bool
+    /// The tool's entry in `tools/list`.
+    pub listing: str
+}
+
+priv fn push_json(mut out: str, s: str) {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, s)
+    out.push(std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => "\"\"" })
+}
+
+pub fn json_string(s: str) -> str {
+    let out: str = ""
+    push_json(mut out, s)
+    out
+}
+
+priv fn name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+/// The command's schema, saying as well that every argument is required and no other is taken,
+/// which is how the core reads them.
+priv fn input_schema(command: str, schema: str) -> str fails { Setup } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(schema)?
+    } catch {
+        std.json.Bad { .. } => fail Setup { message: "`$command` has a broken schema" },
+    }
+    let root = doc.root()
+    let .Some(properties) = root.get("properties") else { fail Setup { message: "`$command` has a broken schema" } }
+    if !properties.is_object() || !root.is_object() { fail Setup { message: "`$command` has a broken schema" } }
+    let required: Vec<str> = []
+    let fields = properties.fields()
+    while fields.next(properties) is .Some(f) { required.push(json_string(f.key_str())) }
+    let body: str = root.encode()
+    "${body[0..body.len() - 1]},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+}
+
+priv fn listing(name: str, description: str, schema: str, read_only: bool) -> str {
+    // A write may replace or delete, so it is never announced as harmless.
+    "{\"name\":${json_string(name)},\"description\":${json_string(description)},\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"openWorldHint\":false}}"
+}
+
+/// The tools for an app's commands. Refuses a name a client could not use and two commands that
+/// would share one.
+pub fn tools_of(specs: Vec<vessel.Spec>) -> Vec<Tool> fails { Setup } {
+    let out: Vec<Tool> = []
+    let taken: Set<str> = Set.new()
+    taken.insert(STATUS_TOOL.clone())
+    for spec in specs {
+        if spec.name.is_empty() || spec.name.len() > MAX_TOOL_NAME {
+            fail Setup { message: "the command name `${spec.name}` is not 1 to 64 bytes" }
+        }
+        for i in 0..spec.name.len() {
+            if !name_byte(spec.name.byte(i)) {
+                fail Setup { message: "the command name `${spec.name}` holds a character a tool name can't" }
+            }
+        }
+        let name: str = spec.name.replace(".", "-")
+        if !taken.insert(name.clone()) { fail Setup { message: "two tools would be named `$name`" } }
+        let read_only: bool = spec.risk is .Read
+        let what: str = match spec.risk {
+            .Read => "Reads only; runs at once.",
+            .Write => "Changes files. Nothing changes until the owner approves: the call returns an approval id for vessel_status.",
+            .Danger => "Dangerous. Nothing changes until the owner approves: the call returns an approval id for vessel_status.",
+        }
+        let text = listing(name, "${spec.name}: $what", input_schema(spec.name, spec.args_schema)?, read_only)
+        out.push(Tool { name, command: spec.name.clone(), read_only, listing: text })
+    }
+    out
+}
+
+priv fn status_listing() -> str {
+    listing(STATUS_TOOL, "What became of a call that needed approval: pending, applied (with the result), denied, expired, stale or failed. Only this session's own calls.",
+        r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#, true)
+}

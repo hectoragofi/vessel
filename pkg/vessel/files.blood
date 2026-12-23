@@ -48,7 +48,12 @@ pub fn read_text(path: str) -> str needs { ReadFiles } fails { FileError } {
     try {
         std.text.from_utf8(bytes)?
     } catch {
-        std.Malformed { .. } => fail FileError { message: "not text: $path" },
+        std.Malformed { .. } => {
+            // Only a path from the app's folder is repeated: see `shown_path`.
+            let p = path.replace("\\", "/")
+            let absolute: bool = p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':')
+            fail FileError { message: if absolute { "not a text file" } else { "not text: $path" } }
+        }
     }
 }
 

@@ -1,0 +1,40 @@
+namespace vessel_mcp
+
+priv fn spec(name: str, risk: vessel.Risk, args: Vec<str>) -> vessel.Spec {
+    let props: Vec<str> = []
+    for a in args { props.push("\"$a\":{\"type\":\"string\"}") }
+    let services: Vec<str> = ["vessel.ReadFiles"]
+    if !(risk is .Read) { services.push("vessel.WriteFiles") }
+    vessel.Spec {
+        name: name.clone(),
+        risk,
+        services: move services,
+        args_schema: "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}}",
+        result_schema: "{}",
+        ts_args: "",
+        ts_value: "",
+    }
+}
+
+priv fn specs() -> Vec<vessel.Spec> {
+    [spec("notes.load", .Read, ["path"]), spec("notes.save", .Write, ["path", "body"]), spec("notes.wipe", .Danger, ["path"])]
+}
+
+priv fn run_fake(name: str, args: str) -> str needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    let path = vessel.arg_text(args, "path")?
+    if name == "notes.load" { return json_string(vessel.read_text(path)?) }
+    if name == "notes.save" { vessel.write_text(path, vessel.arg_text(args, "body")?)? } else { vessel.WriteFiles.remove(path)? }
+    "true"
+}
+
+priv layer FakeApp: vessel.App needs { vessel.ReadFiles, vessel.WriteFiles } {
+    fn commands() -> Vec<vessel.Spec> { specs() }
+    fn probe() { vessel.prove() }
+    fn run(name: str, args: str) -> vessel.Reply {
+        try {
+            vessel.Reply.Ok { json: run_fake(name, args)? }
+        } catch {
+            vessel.FileError { code, message } => vessel.Reply.Failed { code, message },
+        }
+    }
+}

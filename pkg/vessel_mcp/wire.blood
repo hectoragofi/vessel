@@ -1,0 +1,112 @@
+// The channel between the bridge and the app: lines over a loopback socket. Each side proves it
+// read the secret in the endpoint file before anything else is said, and the secret itself never
+// crosses the socket, so a program that takes over a dead app's port learns nothing.
+namespace vessel_mcp
+
+/// The file in the state folder that says where the running app listens.
+pub const ENDPOINT_FILE: str = "mcp-endpoint"
+priv const HEADER: str = "vessel-mcp 1"
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let n = b.to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+priv fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    .None
+}
+
+priv fn unhex(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        let .Some(high) = nibble(text.byte(i * 2)) else { return .None }
+        let .Some(low) = nibble(text.byte(i * 2 + 1)) else { return .None }
+        out.push(high * 16 + low)
+    }
+    .Some(move out)
+}
+
+/// What `side` answers to the other's `nonce`.
+priv fn proof(key: [u8], side: str, nonce: str) -> str {
+    let fixed: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        if i < key.len() { fixed[i] = key[i] }
+    }
+    let message: str = "$HEADER $side $nonce"
+    let mac = std.hash.blake3_keyed(fixed, std.bytes.of_str(message).view_of())
+    hex(mac)
+}
+
+priv fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let differ: u8 = 0
+    for i in 0..a.len() { differ |= a.byte(i) ^ b.byte(i) }
+    differ == 0
+}
+
+priv struct Address {
+    port: u16
+    key: Vec<u8>
+}
+
+priv fn endpoint_text(port: u16, key: [u8]) -> str {
+    "$HEADER $port ${hex(key)}\n"
+}
+
+priv fn read_address(text: str) -> Option<Address> {
+    let parts = text.trim().split(" ")
+    if parts.len() != 4 || "${parts[0]} ${parts[1]}" != HEADER { return .None }
+    let port: u64 = try {
+        std.num.parse_u64(parts[2])?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow => return .None,
+    }
+    if port == 0 || port > 65535 { return .None }
+    let .Some(key) = unhex(parts[3]) else { return .None }
+    if key.len() != 32 { return .None }
+    .Some(Address { port: port.to_u16(), key: key.clone() })
+}
+
+/// Where the first line of `input` ends.
+priv fn line_end(input: [u8]) -> Option<u64> {
+    for i in 0..input.len() {
+        if input[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+/// `bytes` as text, or `""`, which no message is.
+priv fn text_or_empty(bytes: [u8]) -> str {
+    let found: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    found ?? ""
+}
+
+/// Takes the first whole line out of `input`, without its line break.
+priv fn take_line(mut input: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let .Some(end) = line_end(input.view_of()) else { return .None }
+    let line: Vec<u8> = []
+    let keep = std.bytes.Bytes.new()
+    {
+        let all: [u8] = input.view_of()
+        let cut: u64 = end
+        if cut > 0 && all[cut - 1] == '\r' { cut -= 1 }
+        for i in 0..cut { line.push(all[i]) }
+        keep.push_bytes(all[end + 1..all.len()])
+    }
+    input = move keep
+    .Some(move line)
+}

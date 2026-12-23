@@ -1,0 +1,270 @@
+namespace vessel_mcp
+
+priv fn tell(mut client: Client, mut server: vessel.Server, line: str)
+    -> Answer needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let tools: Vec<Tool> = try { tools_of(vessel.App.commands())? } catch { Setup { .. } => [] }
+    client.message(mut server, tools.view_of(), std.bytes.of_str(line).view_of(), true)
+}
+
+priv fn hello(name: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":${json_string(name)},\"version\":\"1\"}}}"
+}
+
+priv fn call_line(id: u64, tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+}
+
+priv fn save_a() -> str { call_line(1, "notes-save", r#"{"path":"a.md","body":"new"}"#) }
+
+priv fn disk_a() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/app/a.md") ?? "<none>" }
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app")?
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.write_text("/app/a.md", "old")?
+    std.sys.write_text("/data/audit.log", "")?
+}
+
+test "nothing but initialize and ping is answered before the handshake" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                assert tell(mut client, mut server, save_a()).reply.contains("not initialized")
+                assert tell(mut client, mut server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).reply.contains("not initialized")
+                assert tell(mut client, mut server, r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#).reply.contains("\"result\":{}")
+                assert tell(mut client, mut server, hello("bot")).reply.contains("\"protocolVersion\":\"2025-11-25\"")
+                assert tell(mut client, mut server, hello("bot")).reply.contains("already initialized")
+                assert tell(mut client, mut server, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).reply == ""
+                assert disk_a() == "old"
+            }
+        }
+    }
+}
+
+test "tools carry mapped names, strict schemas and honest annotations" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                let got = tell(mut client, mut server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).reply
+                for part in ["\"name\":\"notes-load\"", "\"name\":\"notes-save\"", "\"name\":\"notes-wipe\"", "\"name\":\"vessel_status\"",
+                    "\"required\":[\"path\",\"body\"],\"additionalProperties\":false", "\"readOnlyHint\":true,\"destructiveHint\":false",
+                    "\"readOnlyHint\":false,\"destructiveHint\":true"] {
+                    if !got.contains(part) { let _ = dbg(got.clone()) }
+                    assert got.contains(part)
+                }
+                assert !got.contains("approve\"") && !got.contains("undo") && !got.contains("clear")
+            }
+        }
+    }
+}
+
+test "command names that a client can't use or that collide are refused" {
+    let long: str = ""
+    for i in 0..70 { long.push("a") }
+    for bad in ["no spaces", "a-b.c", "né.x", "", long] {
+        assert (try tools_of([spec(bad, .Read, [])])).is_err()
+    }
+    assert (try tools_of([spec("a.b", .Read, []), spec("a.b", .Read, [])])).is_err()
+    assert (try tools_of([spec("vessel_status", .Read, [])])).is_err()
+    assert (try tools_of([spec("a.b", .Read, []), spec("a_b", .Read, [])])).is_ok()
+}
+
+test "a write waits for the owner and the status follows it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                let read = tell(mut client, mut server, call_line(1, "notes-load", r#"{"path":"a.md"}"#))
+                assert read.reply.contains(r#""text":"\"old\"""#) && read.approval is .None
+                let asked = tell(mut client, mut server, save_a())
+                let id: str = asked.approval ?? ""
+                assert id == "a1" && asked.reply.contains("needs_approval") && asked.reply.contains("edit a.md")
+                assert disk_a() == "old"
+                let status = call_line(2, "vessel_status", "{\"id\":\"$id\"}")
+                assert tell(mut client, mut server, status).reply.contains("pending")
+                let _ = server.answer(id, true)
+                assert disk_a() == "new"
+                assert tell(mut client, mut server, status).reply.contains("applied")
+            }
+        }
+    }
+}
+
+test "denied, stale and expired are told apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                let first: str = tell(mut client, mut server, save_a()).approval ?? ""
+                let _ = server.answer(first, false)
+                assert tell(mut client, mut server, call_line(2, "vessel_status", "{\"id\":\"$first\"}")).reply.contains("denied")
+                let second: str = tell(mut client, mut server, save_a()).approval ?? ""
+                let _ = try std.sys.write_text("/app/a.md", "mine")
+                let _ = server.answer(second, true)
+                assert tell(mut client, mut server, call_line(3, "vessel_status", "{\"id\":\"$second\"}")).reply.contains("stale")
+                assert disk_a() == "mine"
+                let third: str = tell(mut client, mut server, save_a()).approval ?? ""
+                std.sys.Clock.sleep(std.time.seconds(601))
+                assert tell(mut client, mut server, call_line(4, "vessel_status", "{\"id\":\"$third\"}")).reply.contains("expired")
+                assert disk_a() == "mine"
+            }
+        }
+    }
+}
+
+test "two connections with one name can't see each other's approvals" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let one = Client.new()
+                let two = Client.new()
+                let _ = tell(mut one, mut server, hello("claude"))
+                let _ = tell(mut two, mut server, hello("claude"))
+                let id: str = tell(mut one, mut server, save_a()).approval ?? ""
+                let status = call_line(2, "vessel_status", "{\"id\":\"$id\"}")
+                let other = tell(mut two, mut server, status).reply
+                assert other.contains("no such approval") && !other.contains("pending")
+                assert tell(mut one, mut server, status).reply.contains("pending")
+                assert two.leave(mut server).is_empty()
+                assert server.approval(id).is_some()
+            }
+        }
+    }
+}
+
+test "there is no way to approve, and the name can't make the caller the page" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("ui"))
+                let id: str = tell(mut client, mut server, save_a()).approval ?? ""
+                for method in ["approve", "vessel/approve", "approval/answer", "vessel.undo", "resources/list", "prompts/list", "server/discover", "completion/complete"] {
+                    let got = tell(mut client, mut server, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"$method\",\"params\":{\"id\":\"$id\",\"yes\":true}}")
+                    assert got.reply.contains("-32601")
+                }
+                for tool in ["vessel_approve", "vessel_answer", "vessel_undo", "vessel-undo", "vessel_clear_history"] {
+                    assert tell(mut client, mut server, call_line(6, tool, "{\"id\":\"$id\"}")).reply.contains("-32602")
+                }
+                assert tell(mut client, mut server, call_line(7, "vessel_status", "{\"id\":\"$id\",\"yes\":true}")).reply.contains("bad_args")
+                assert disk_a() == "old"
+                let shown = server.approval(id)
+                let caller: str = if shown is .Some(v) { v.caller.clone() } else { "" }
+                assert caller == "agent:ui"
+            }
+        }
+    }
+}
+
+test "hostile input gets an error and runs nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                let batch = "[${save_a()}]"
+                let cases: Vec<str> = [
+                    batch,
+                    "not json",
+                    "{",
+                    "3",
+                    "null",
+                    r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#,
+                    r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                    r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+                    r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notes-save","arguments":[]}}"#,
+                    r#"{"jsonrpc":"2.0","id":1}"#,
+                ]
+                for line in cases {
+                    let got = tell(mut client, mut server, line).reply
+                    if !got.contains("\"error\"") { let _ = dbg(line.clone()) }
+                    assert got.contains("\"error\"")
+                }
+                let bytes: Vec<u8> = [0xff, 0xfe, 0x7b]
+                let tools: Vec<Tool> = try { tools_of(specs())? } catch { Setup { .. } => [] }
+                assert client.message(mut server, tools.view_of(), bytes.view_of(), true).reply.contains("-32700")
+                // A call without an id is a notification: it is never run.
+                let quiet = tell(mut client, mut server, r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"notes-save","arguments":{"path":"a.md","body":"x"}}}"#)
+                assert quiet.reply == "" && quiet.approval is .None
+                // A reply to a request nobody made is ignored.
+                assert tell(mut client, mut server, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#).reply == ""
+                assert disk_a() == "old"
+            }
+        }
+    }
+}
+
+test "one connection can't fill the queue, and leaving empties it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let _ = tell(mut client, mut server, hello("bot"))
+                for i in 0..MAX_WAITING { assert tell(mut client, mut server, save_a()).approval.is_some() }
+                for i in 0..50 {
+                    let more = tell(mut client, mut server, save_a())
+                    assert more.approval is .None && more.reply.contains("too many calls")
+                }
+                assert tell(mut client, mut server, call_line(1, "notes-load", r#"{"path":"a.md"}"#)).reply.contains("old")
+                assert client.leave(mut server).len() == MAX_WAITING
+                assert server.approval("a1") is .None
+                assert disk_a() == "old"
+            }
+        }
+    }
+}
+
+test "the 2026-07-28 form needs no handshake and an unknown version is named" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        fixture()?
+        provide { vessel.Files(["/app"], false) } {
+            provide { FakeApp } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                let client = Client.new()
+                let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"New<>Client","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+                let found = tell(mut client, mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$meta}}").reply
+                assert found.contains("\"supportedVersions\":[\"2026-07-28\"]") && found.contains("\"resultType\":\"complete\"")
+                let listed = tell(mut client, mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{$meta}}").reply
+                assert listed.contains("\"ttlMs\":0") && listed.contains("notes-save")
+                let asked = tell(mut client, mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"notes-save\",\"arguments\":{\"path\":\"a.md\",\"body\":\"n\"},$meta}}")
+                let id: str = asked.approval ?? ""
+                let shown = server.approval(id)
+                let caller: str = if shown is .Some(v) { v.caller.clone() } else { "" }
+                assert caller == "agent:NewClient"
+                let old = tell(mut client, mut server, r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01"}}}"#).reply
+                assert old.contains("-32022") && old.contains("\"requested\":\"1900-01-01\"")
+            }
+        }
+    }
+}
+
+test "a name is reduced to plain characters" {
+    assert clean_name("Claude Code 2.1") == "Claude Code 2.1"
+    assert clean_name("a\nb<script>") == "abscript"
+    assert clean_name("‮") == "unnamed"
+    assert clean_name("   ") == "unnamed"
+}

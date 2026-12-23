@@ -1,0 +1,166 @@
+// `app.exe --mcp`: passes MCP lines between stdio and the running app. It opens no files of the
+// app's, runs no command and starts no server.
+namespace vessel_mcp
+
+priv const CONNECT_SECONDS: i64 = 2
+priv const ANSWER_NS: u64 = 5_000_000_000
+priv const NOT_RUNNING: str = "The app is not running. Start the app, then connect again."
+priv const LOST: str = "The app closed the connection. Restart this MCP server once the app is running. Changes still waiting for approval are not applied."
+
+priv struct Link {
+    fd: i32 = -1
+    input: std.bytes.Bytes
+    lost: bool = false
+}
+
+/// One line from the app. Without `deadline` it waits as long as it takes.
+priv fn receive(mut link: Link, deadline: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(link.fd)
+    let got: Option<Vec<u8>> = .None
+    loop {
+        if take_line(mut link.input) is .Some(line) {
+            got = .Some(move line)
+            break
+        }
+        let over: bool = false
+        try {
+            over = std.sys.Net.recv_upto(fd, mut link.input, 65_536)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(5)) } else { over = true }
+            }
+        }
+        if deadline is .Some(end) {
+            if std.sys.Clock.now() > end { over = true }
+        }
+        if over { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn send_line(raw: i32, line: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(line)
+    out.push_str("\n")
+    let outcome = try std.sys.Net.send(fd, out.view_of())
+    let sent: bool = outcome.is_ok()
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+priv fn ask(mut link: Link, line: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    if !send_line(link.fd, std.bytes.of_str(line).view_of()) { return "" }
+    let .Some(reply) = receive(mut link, .Some(std.sys.Clock.now() + ANSWER_NS)) else { return "" }
+    text_or_empty(reply.view_of())
+}
+
+priv fn drop_link(mut link: Link) needs { std.sys.Net } {
+    if link.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(link.fd)) }
+    link.fd = -1
+    link.input.clear()
+}
+
+/// Proves both ends to each other. The app speaks first about the secret.
+priv fn prove_both(mut link: Link, key: [u8]) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let nonce: str = try {
+        hex(random_bytes(32)?.view_of())
+    } catch {
+        Setup { .. } => return false,
+    }
+    let parts = ask(mut link, "hello $nonce").split(" ")
+    if parts.len() != 3 || parts[0] != "vessel" || !same(parts[1], proof(key, "app", nonce)) { return false }
+    ask(mut link, proof(key, "bridge", parts[2])) == "ready"
+}
+
+/// Connects to the app whose state folder this is, if it is running.
+priv fn connect(state: str) -> Option<Link> needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let text: str = try {
+        std.sys.Fs.read_text("$state/$ENDPOINT_FILE")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let .Some(address) = read_address(text) else { return .None }
+    let link: Link = Link { input: std.bytes.Bytes.new() }
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(address.port), .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))?
+        let switched = try std.sys.Net.set_nonblocking(fd, true)
+        let ready: bool = switched.is_ok()
+        link.fd = std.os.into_raw(move fd)
+        if !ready { drop_link(mut link) }
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if link.fd < 0 { return .None }
+    if !prove_both(mut link, address.key.view_of()) {
+        drop_link(mut link)
+        return .None
+    }
+    .Some(move link)
+}
+
+priv fn say(line: str) -> bool needs { std.sys.Stdio } {
+    if line.is_empty() { return true }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Passes one line on and prints what comes back. False once stdout is gone.
+priv fn pass(mut link: Link, state: str, line: [u8])
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if link.lost { return say(refusal_for(line, -32001, LOST)) }
+    if link.fd < 0 {
+        if connect(state) is .Some(found) {
+            link = found.clone()
+        } else {
+            std.sys.Stdio.eprintln(NOT_RUNNING)
+            return say(refusal_for(line, -32001, NOT_RUNNING))
+        }
+    }
+    let reply: Option<Vec<u8>> = if send_line(link.fd, line) { receive(mut link, .None) } else { .None }
+    let .Some(bytes) = reply else {
+        drop_link(mut link)
+        link.lost = true
+        std.sys.Stdio.eprintln(LOST)
+        return say(refusal_for(line, -32001, LOST))
+    }
+    say(text_or_empty(bytes.view_of()))
+}
+
+/// Runs the bridge until stdin ends. `state` is the running app's state folder. Answers the exit
+/// status. Nothing but MCP messages goes to stdout.
+pub fn bridge(state: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let link: Link = Link { input: std.bytes.Bytes.new() }
+    let input = std.bytes.Bytes.new()
+    // Set while the rest of an oversized line is thrown away.
+    let skipping: bool = false
+    loop {
+        while take_line(mut input) is .Some(line) {
+            if skipping {
+                skipping = false
+                continue
+            }
+            if line.is_empty() { continue }
+            if line.len() > MAX_LINE {
+                if !say(refusal_for(std.bytes.of_str("[]").view_of(), -32600, "the message is too large")) { return 1 }
+                continue
+            }
+            if !pass(mut link, state, line.view_of()) { return 1 }
+        }
+        if input.len() > MAX_LINE {
+            if !skipping && !say(refusal_for(std.bytes.of_str("[]").view_of(), -32600, "the message is too large")) { return 1 }
+            skipping = true
+            input.clear()
+        }
+        let n: u64 = try { std.sys.Stdio.read_in(mut input)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    drop_link(mut link)
+    0
+}

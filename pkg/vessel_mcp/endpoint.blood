@@ -1,0 +1,316 @@
+// The app's side of the channel. The app calls [[vessel_mcp.Endpoint.poll]] from its own loop,
+// so agent calls run one at a time, on the same thread as everything else that uses the server.
+// Nothing here blocks.
+namespace vessel_mcp
+
+/// Connections at once, proven or not.
+pub const MAX_CONNECTIONS: u64 = 8
+/// Agent calls waiting for the owner, across all connections. Half the core's queue.
+pub const MAX_AGENTS_WAITING: u64 = 8
+/// How long a connection has to prove it knows the secret.
+pub const PROOF_NS: u64 = 5_000_000_000
+/// Lines one connection gets answered per poll, so it can't starve the window.
+priv const LINES_PER_POLL: u64 = 4
+priv const READ_CHUNK: u64 = 65_536
+priv const MAX_PROOF_LINE: u64 = 256
+
+priv enum Stage {
+    Hello
+    Proof { nonce: str }
+    Open
+}
+
+priv struct Conn {
+    fd: i32
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    stage: Stage
+    client: Client
+    since: u64
+    gone: bool = false
+}
+
+pub struct Endpoint {
+    pub port: u16
+    priv listener: i32
+    priv key: Vec<u8>
+    priv file: str
+    priv tools: Vec<Tool>
+    priv conns: Vec<Conn>
+}
+
+/// What the app has to do after a poll.
+pub struct Polled {
+    /// New approvals to show the owner: [[vessel.Server.approval]], then [[vessel.Server.answer]].
+    pub approvals: Vec<str>
+    /// Approvals whose agent has gone. A window showing one can close.
+    pub withdrawn: Vec<str>
+    /// Messages for the page.
+    pub messages: Vec<str>
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn listen_local() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    let port: u16 = 0
+    let failed: bool = false
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        port = std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { .. } => failed = true,
+    }
+    if failed {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    (std.os.into_raw(move fd), port)
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Setup } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { .. } => fail Setup { message: "the system gave no random bytes" },
+    }
+}
+
+/// Starts listening for agents on loopback and writes the endpoint file. Takes the state folder
+/// first, so a second copy of the app can't replace the running one's file. The file is private
+/// because the state folder is: keep that folder in the user's own profile.
+pub fn Endpoint.open(mut server: vessel.Server)
+    -> Endpoint needs { std.sys.Fs, std.sys.Net, std.sys.Random, vessel.Session, vessel.App } fails { Setup } {
+    try {
+        server.claim()?
+    } catch {
+        vessel.ApplyError { message, .. } => fail Setup { message: message.clone() },
+    }
+    let tools = tools_of(vessel.App.commands())?
+    let key = random_bytes(32)?
+    let listener: i32 = -1
+    let port: u16 = 0
+    try {
+        let (fd, at) = listen_local()?
+        listener = fd
+        port = at
+    } catch {
+        std.sys.IoError { .. } => fail Setup { message: "no loopback port could be opened for agents" },
+    }
+    let file: str = "${server.state_folder()}/$ENDPOINT_FILE"
+    let failed: bool = false
+    try {
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(endpoint_text(port, key.view_of())).view_of())?
+    } catch {
+        std.sys.IoError { .. } => failed = true,
+    }
+    if failed {
+        close_fd(listener)
+        fail Setup { message: "the agent endpoint file can't be written" }
+    }
+    Endpoint { port, listener, key: move key, file: move file, tools: move tools, conns: [] }
+}
+
+/// Stops listening, drops every connection and what it left waiting, and removes the file.
+pub fn Endpoint.close(mut endpoint: Endpoint, mut server: vessel.Server) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, vessel.Session } {
+    let withdrawn: Vec<str> = []
+    for i in 0..endpoint.conns.len() {
+        for id in endpoint.conns[i].client.leave(mut server) { withdrawn.push(id.clone()) }
+        close_fd(endpoint.conns[i].fd)
+    }
+    endpoint.conns = []
+    if endpoint.listener >= 0 {
+        close_fd(endpoint.listener)
+        endpoint.listener = -1
+        let _ = try std.sys.Fs.remove(endpoint.file)
+    }
+    withdrawn
+}
+
+priv fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let fd = std.os.from_raw(listener)
+    // Nobody waiting is the usual answer.
+    let got: Option<i32> = try {
+        let conn = std.sys.Net.accept_nonblocking(fd)?
+        .Some(std.os.into_raw(move conn))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn accept_all(mut endpoint: Endpoint) needs { std.sys.Net, std.sys.Clock } {
+    for turn in 0..MAX_CONNECTIONS {
+        let .Some(raw) = accept_one(endpoint.listener) else { return }
+        if endpoint.conns.len() >= MAX_CONNECTIONS {
+            // Someone who has proved nothing makes room, so strangers can't keep agents out.
+            let victim: Option<u64> = .None
+            for i in 0..endpoint.conns.len() {
+                if victim is .None && !(endpoint.conns[i].stage is .Open) { victim = .Some(i) }
+            }
+            let .Some(at) = victim else {
+                close_fd(raw)
+                continue
+            }
+            close_fd(endpoint.conns[at].fd)
+            let _ = try endpoint.conns.remove(at)
+        }
+        endpoint.conns.push(Conn {
+            fd: raw,
+            input: std.bytes.Bytes.new(),
+            output: std.bytes.Bytes.new(),
+            stage: .Hello,
+            client: Client.new(),
+            since: std.sys.Clock.now(),
+        })
+    }
+}
+
+/// Sends what is queued, as far as the socket takes it. True once nothing is left.
+priv fn flush(mut conn: Conn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(conn.fd)
+    while conn.sent < conn.output.len() {
+        let stuck: bool = false
+        try {
+            let n = std.sys.Net.send_from(fd, conn.output, conn.sent)?
+            conn.sent += n
+            stuck = n == 0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { conn.gone = true }
+                stuck = true
+            }
+        }
+        if stuck { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    if conn.sent < conn.output.len() { return false }
+    conn.output.clear()
+    conn.sent = 0
+    true
+}
+
+/// One read without waiting. False when there is nothing more for now.
+priv fn fill(mut conn: Conn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(conn.fd)
+    let more: bool = false
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut conn.input, READ_CHUNK)?
+        if n == 0 { conn.gone = true } else { more = true }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { conn.gone = true }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    more
+}
+
+priv fn queue(mut conn: Conn, line: str) {
+    conn.output.push_str(line)
+    conn.output.push_str("\n")
+}
+
+/// The next whole line, reading as much as is there. A line past `limit` ends the connection.
+priv fn next_line(mut conn: Conn, limit: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    loop {
+        if take_line(mut conn.input) is .Some(line) {
+            if line.len() > limit {
+                conn.gone = true
+                return .None
+            }
+            return .Some(move line)
+        }
+        if conn.input.len() > limit {
+            conn.gone = true
+            return .None
+        }
+        if conn.gone || !fill(mut conn) { return .None }
+    }
+    .None
+}
+
+priv fn greet(mut conn: Conn, key: [u8], line: str) needs { std.sys.Random } {
+    let parts = line.split(" ")
+    if parts.len() != 2 || parts[0] != "hello" || parts[1].len() != 64 {
+        conn.gone = true
+        return
+    }
+    let random = try random_bytes(32)
+    let .Ok(bytes) = random else {
+        conn.gone = true
+        return
+    }
+    let nonce: str = hex(bytes.view_of())
+    queue(mut conn, "vessel ${proof(key, "app", parts[1])} $nonce")
+    conn.stage = .Proof { nonce }
+}
+
+priv fn others_waiting(conns: [Conn], server: vessel.Server) -> u64 {
+    let n: u64 = 0
+    for c in conns { n += c.client.waiting(server) }
+    n
+}
+
+priv fn serve(mut endpoint: Endpoint, i: u64, mut server: vessel.Server, mut polled: Polled)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    for turn in 0..LINES_PER_POLL {
+        // A client that doesn't read its replies is not read from.
+        if !flush(mut endpoint.conns.items[i]) || endpoint.conns[i].gone { return }
+        let limit: u64 = if endpoint.conns[i].stage is .Open { MAX_LINE } else { MAX_PROOF_LINE }
+        let .Some(line) = next_line(mut endpoint.conns.items[i], limit) else { return }
+        let text: str = text_or_empty(line.view_of())
+        match endpoint.conns[i].stage {
+            .Hello => greet(mut endpoint.conns.items[i], endpoint.key.view_of(), text),
+            .Proof(nonce) => {
+                if same(text, proof(endpoint.key.view_of(), "bridge", nonce)) {
+                    endpoint.conns.items[i].stage = .Open
+                    queue(mut endpoint.conns.items[i], "ready")
+                } else {
+                    endpoint.conns.items[i].gone = true
+                }
+            }
+            .Open => {
+                let may_wait: bool = others_waiting(endpoint.conns.view_of(), server) < MAX_AGENTS_WAITING
+                let answer = endpoint.conns.items[i].client.message(mut server, endpoint.tools.view_of(), line.view_of(), may_wait)
+                for m in answer.page { polled.messages.push(m.clone()) }
+                if answer.approval is .Some(id) { polled.approvals.push(id.clone()) }
+                queue(mut endpoint.conns.items[i], answer.reply)
+            }
+        }
+        let _ = flush(mut endpoint.conns.items[i])
+    }
+}
+
+/// Takes new connections and answers what has arrived. Call it often: agents wait for it.
+pub fn Endpoint.poll(mut endpoint: Endpoint, mut server: vessel.Server)
+    -> Polled needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, vessel.Session, vessel.App } {
+    let polled: Polled = Polled { approvals: [], withdrawn: [], messages: [] }
+    if endpoint.listener < 0 { return polled }
+    let expired = server.expire()
+    for m in expired.messages { polled.messages.push(m.clone()) }
+    accept_all(mut endpoint)
+    let now = std.sys.Clock.now()
+    for i in 0..endpoint.conns.len() {
+        serve(mut endpoint, i, mut server, mut polled)
+        if !(endpoint.conns[i].stage is .Open) && now > endpoint.conns[i].since && now - endpoint.conns[i].since > PROOF_NS {
+            endpoint.conns.items[i].gone = true
+        }
+    }
+    let at: u64 = 0
+    while at < endpoint.conns.len() {
+        if !endpoint.conns[at].gone {
+            at += 1
+            continue
+        }
+        for id in endpoint.conns[at].client.leave(mut server) { polled.withdrawn.push(id.clone()) }
+        close_fd(endpoint.conns[at].fd)
+        let _ = try endpoint.conns.remove(at)
+    }
+    polled
+}

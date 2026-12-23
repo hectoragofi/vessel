@@ -21,6 +21,8 @@ priv fn prepare(kind: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
     if kind != "undo" { return }
     let server = Server.new("/data/audit.log", "/data/state")
     if send(mut server, bot(), "shuffle", "{}").approval is .Some(id) { let _ = server.answer(id, true) }
+    // The process ends here, which frees the state folder.
+    server.close()
 }
 
 priv fn change(kind: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
@@ -33,11 +35,13 @@ priv fn change(kind: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
     } else if send(mut server, bot(), cmd, "{}").approval is .Some(id) {
         let _ = server.answer(id, true)
     }
+    server.close()
 }
 
 priv fn restart() needs { std.sys.Fs, std.sys.Clock, Session } {
     let server = Server.new("/data/audit.log", "/data/state")
     let _ = try server.recover()
+    server.close()
 }
 
 /// Restarts, recovers twice and says whether the files are `old`, `new` or wrong.
@@ -332,6 +336,7 @@ test "recovery that can't look yet keeps the history file for later" {
                         let r = server.recover()?
                         assert r.failed.len() == 1 && r.damaged.is_empty()
                         assert pending() == 1
+                        server.close()
                     }
                 }
                 provide { Files(["/app"], false) } {

@@ -38,7 +38,7 @@ priv fn check_here(path: str, expect: str) needs { std.sys.Fs, Session } fails {
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !same { fail ApplyError { code: .Stale, message: "a file changed while applying: $path" } }
+    if !same { fail ApplyError { code: .Stale, message: "a file changed while applying: ${Session.relative(path)}" } }
 }
 
 /// Where the new bytes for `path` wait before they are swapped in.

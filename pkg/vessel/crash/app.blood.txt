@@ -1,0 +1,104 @@
+// A program that makes one large change through the core, to be killed from outside while it does.
+// `crash.exe <mode> <folder>`; the folder holds `app/`, `state/` and `audit.log`.
+namespace crashapp
+
+priv const EDITS: u64 = 100
+priv const MOVES: u64 = 20
+priv const REMOVED: u64 = 20
+priv const CREATED: u64 = 20
+
+/// 32 KiB that starts with `tag`: the harness builds the same bytes.
+priv fn body(tag: str) -> str {
+    let out: str = ""
+    while out.len() < 32768 { out.push("$tag\n") }
+    out
+}
+
+priv fn flip() needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } {
+    for i in 0..EDITS { vessel.write_text("edit$i.txt", body("new $i"))? }
+    vessel.WriteFiles.make_dir("moved")?
+    for i in 0..MOVES { vessel.WriteFiles.rename("move$i.txt", "moved/move$i.txt")? }
+    for i in 0..REMOVED { vessel.WriteFiles.remove("old/gone$i.txt")? }
+    vessel.WriteFiles.remove("old")?
+    vessel.WriteFiles.make_dir("fresh/deep")?
+    for i in 0..CREATED { vessel.write_text("fresh/deep/n$i.txt", body("made $i"))? }
+}
+
+priv layer Commands: vessel.App needs { vessel.ReadFiles, vessel.WriteFiles } {
+    fn commands() -> Vec<vessel.Spec> {
+        [vessel.Spec {
+            name: "crash.flip",
+            risk: .Write,
+            services: ["vessel.ReadFiles", "vessel.WriteFiles"],
+            args_schema: r#"{"type":"object","properties":{}}"#,
+            result_schema: "{}",
+            ts_args: "",
+            ts_value: "",
+        }]
+    }
+    fn probe() { vessel.prove() }
+    fn run(name: str, args: str) -> vessel.Reply {
+        try {
+            flip()?
+            vessel.Reply.Ok { json: "true" }
+        } catch {
+            vessel.FileError { code, message } => vessel.Reply.Failed { code, message },
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+}
+
+priv fn apply(mut server: vessel.Server, caller: vessel.Caller)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, vessel.Session, vessel.App } {
+    say("ready")
+    let request: str = r#"{"v":1,"id":"1","cmd":"crash.flip","args":{}}"#
+    let r = server.handle(caller.clone(), std.bytes.of_str(request).view_of())
+    let last: str = ""
+    for m in r.messages { last = m.clone() }
+    if r.approval is .Some(id) {
+        let answered = server.answer(id, true)
+        for m in answered.messages { last = m.clone() }
+    }
+    say("done $last")
+}
+
+pub fn main() -> u8 {
+    let status: u8 = 0
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode: str = args[0].clone()
+        let dir: str = args[1].clone()
+        provide { vessel.Files(["$dir/app"], true) } {
+            provide { Commands } {
+                let server = vessel.Server.new("$dir/audit.log", "$dir/state")
+                try {
+                    let found = server.recover()?
+                    if mode == "page" {
+                        apply(mut server, .Ui)
+                    } else if mode == "agent" {
+                        apply(mut server, .Agent { name: "crasher" })
+                    } else if mode == "hold" {
+                        say("held")
+                        let more = std.bytes.Bytes.new()
+                        loop (open: bool = true) {
+                            if !open { break }
+                            let n: u64 = try { std.sys.Stdio.read_in(mut more)? } catch { std.sys.IoError { .. } => 0 }
+                            continue(n > 0)
+                        }
+                    } else {
+                        say("recovered ${found.rolled_back} ${found.left_alone.len()} ${found.failed.len()} ${found.damaged.len()}")
+                    }
+                } catch {
+                    vessel.ApplyError { message, .. } => {
+                        say("refused $message")
+                        status = 3
+                    }
+                }
+            }
+        }
+    }
+    status
+}
