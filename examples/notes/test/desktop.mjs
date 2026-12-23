@@ -540,6 +540,10 @@ await section('the history window', async () => {
     ['Undo this change', 'Clear history\u2026'].every(n => nodes.some(e => e.name === n && /button/i.test(e.type))),
     JSON.stringify(nodes.map(e => e.name).slice(0, 12)))
 
+  const named = (type, name) => nodes.some(e => type.test(e.type) && e.name === name)
+  check('screen reader: the two lists have names and the sentence is text', named(/^list$/i, 'Agent changes') &&
+    named(/^list$/i, 'What changed') && named(/^text$/i, 'claude: Deleted Groceries.md'), JSON.stringify(nodes.map(e => `${e.type}: ${e.name}`).slice(0, 16)))
+
   const focused = () => hmust('focus').split('\t')[1]
   check('history, keyboard: the focus starts on the list of changes', focused() === '200', focused())
   await shot('history-focus-on-list', 300)
@@ -570,6 +574,7 @@ await section('the history window', async () => {
   check('history: an undo of a changed file is refused and changes nothing', read(f, 'Trip to Lisbon.md') === 'edited by someone else\n' &&
     !part(window, '204').enabled, read(f, 'Trip to Lisbon.md'))
   note(`refusal: "${part(window, '206').text}"`)
+  check('history: the keyboard is not lost when Undo is greyed out', focused() === '200', focused())
   whole('history, refused', historyWindow())
   await shot('history-refused')
 

@@ -1010,7 +1010,12 @@ static void test_history(void) {
     GetWindowRect(part(H_KEEP), &keep);
     GetWindowRect(part(H_CLEAR), &now_at);
     GetWindowRect(part(H_FORGET), &forget_at);
-    CHECK(keep.left == now_at.left && forget_at.left > keep.right, "Keep stands where Clear was, Delete elsewhere");
+    /* Not the same left edge: the link reaches further left, so that its words line up with the list.
+     * What has to hold is that a second click on those words keeps, and never deletes. */
+    POINT again = {(now_at.left + now_at.right) / 2, (now_at.top + now_at.bottom) / 2};
+    RECT both;
+    CHECK(PtInRect(&keep, again) && !IntersectRect(&both, &forget_at, &now_at) && forget_at.left > keep.right,
+          "Keep stands where Clear was, Delete elsewhere");
     push_button(H_KEEP);
     CHECK(!part_shown(H_QUESTION) && part_shown(H_UNDO) && !*wait_asked(), "Keep keeps");
     push_button(H_CLEAR);

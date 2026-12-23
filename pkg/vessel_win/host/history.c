@@ -18,7 +18,7 @@
 
 enum {
     ID_ENTRIES = 200, ID_SENTENCE, ID_STATE, ID_CHANGES, ID_UNDO, ID_CLEAR, ID_NOTICE,
-    ID_QUESTION, ID_KEEP, ID_FORGET, ID_EMPTY, ID_ABOUT,
+    ID_QUESTION, ID_KEEP, ID_FORGET, ID_EMPTY, ID_ABOUT, ID_ENTRIES_LABEL, ID_CHANGES_LABEL,
 };
 #define WM_PICK (WM_APP + 4) /* the selection moved; handled once it has settled */
 #define WIDTH 920
@@ -27,7 +27,7 @@ enum {
 #define MIN_HEIGHT 460
 #define MARGIN 24
 #define SIDE 300     /* the list of changes */
-#define ENTRY 92     /* one of them */
+#define ENTRY 74     /* one of them */
 #define MAX_ENTRIES 64
 #define MAX_EVENTS 8
 #define ID_CAP 64
@@ -60,7 +60,7 @@ static struct {
     vd_palette palette;
     HBRUSH window_brush;
     RECT list_box, diff_box;
-    WNDPROC list_proc;
+    WNDPROC list_proc, words_proc;
 } shown;
 
 static char *events[MAX_EVENTS];
@@ -167,8 +167,7 @@ static int link_width(int id) {
 }
 
 /* A control that went away or can't be pressed must not keep the keyboard. */
-static void keep_focus(void) {
-    HWND at = GetFocus();
+static void keep_focus(HWND at) {
     if (!at || GetParent(at) != shown.hwnd) return;
     if ((GetWindowLongW(at, GWL_STYLE) & WS_VISIBLE) && IsWindowEnabled(at)) return;
     SetFocus(shown.count ? item(ID_ENTRIES) : shown.hwnd);
@@ -178,12 +177,15 @@ static void show_part(int id, bool on) { ShowWindow(item(id), on ? SW_SHOWNA : S
 
 /* Which controls show, what they say and what can be pressed. Nothing moves here. */
 static void update(void) {
+    HWND focus = GetFocus(); /* disabling a control takes the focus away, so ask first */
     bool some = shown.count != 0;
     show_part(ID_EMPTY, !some);
     show_part(ID_ABOUT, !some);
+    show_part(ID_ENTRIES_LABEL, some);
     show_part(ID_ENTRIES, some);
     show_part(ID_SENTENCE, some);
     show_part(ID_STATE, some);
+    show_part(ID_CHANGES_LABEL, some && diff_is_picked());
     show_part(ID_CHANGES, some && diff_is_picked());
     show_part(ID_UNDO, some && !shown.confirming);
     show_part(ID_CLEAR, (some || shown.stored) && !shown.confirming);
@@ -201,7 +203,7 @@ static void update(void) {
     }
     set_words(ID_NOTICE, shown.notice);
     EnableWindow(item(ID_UNDO), some && diff_is_picked() && !*shown.items[shown.at].changed);
-    keep_focus();
+    keep_focus(focus);
     InvalidateRect(shown.hwnd, NULL, TRUE);
 }
 
@@ -305,11 +307,10 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     vd_text(d->hDC, &at, e->when, shown.fonts.note, quiet, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     RECT who = {r.left, r.top, r.right - size.cx - VD(8, dpi), r.top + VD(18, dpi)};
     vd_marked(d->hDC, p, &who, e->who, shown.fonts.note_strong, ink, VD(18, dpi), 1);
-    RECT did = {r.left, r.top + VD(21, dpi), r.right, r.top + VD(57, dpi)};
-    int lines = vd_marked(d->hDC, p, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 2);
-    /* right under what it says, so that it can't be read as part of the next one */
-    LONG under = did.top + lines * VD(18, dpi) + VD(3, dpi);
-    RECT state = {r.left, under, r.right, under + VD(16, dpi)};
+    /* one line: the sentence beside the list has it whole */
+    RECT did = {r.left, r.top + VD(21, dpi), r.right, r.top + VD(39, dpi)};
+    vd_marked(d->hDC, p, &did, e->did, shown.fonts.body, ink, VD(18, dpi), 1);
+    RECT state = {r.left, r.bottom - VD(16, dpi), r.right, r.bottom};
     vd_text(d->hDC, &state, *e->changed ? "Can\xe2\x80\x99t be undone" : "Can be undone",
             *e->changed ? shown.fonts.note_strong : shown.fonts.note, *e->changed ? warn : quiet,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -520,7 +521,6 @@ static LRESULT CALLBACK history_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         const DRAWITEMSTRUCT *d = (const DRAWITEMSTRUCT *)lp;
         if (wp == ID_ENTRIES) draw_entry(d);
         else if (wp == ID_CHANGES) draw_change(d);
-        else if (d->CtlType == ODT_STATIC) draw_words(d);
         else draw_button(d);
         return TRUE;
     }
@@ -575,6 +575,28 @@ static bool control(const wchar_t *cls, const char *text, DWORD style, int id) {
                            GetModuleHandleW(NULL), NULL) != NULL;
 }
 
+/* The two lines above the changes stay ordinary text to a screen reader (an owner-drawn static is
+ * a picture to it), and are painted here. */
+static LRESULT CALLBACK words_proc(HWND at, UINT msg, WPARAM wp, LPARAM lp) {
+    DRAWITEMSTRUCT d = {.CtlID = (UINT)GetDlgCtrlID(at), .hwndItem = at, .hDC = (HDC)wp};
+    GetClientRect(at, &d.rcItem);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PRINTCLIENT) {
+        draw_words(&d);
+        return 0;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint;
+        d.hDC = BeginPaint(at, &paint);
+        draw_words(&d);
+        EndPaint(at, &paint);
+        return 0;
+    }
+    LRESULT done = CallWindowProcW(shown.words_proc, at, msg, wp, lp);
+    if (msg == WM_SETTEXT) InvalidateRect(at, NULL, FALSE); /* it paints itself its own way */
+    return done;
+}
+
 /* The changes, reached with the keyboard, show where they are. */
 static LRESULT CALLBACK changes_proc(HWND list, UINT msg, WPARAM wp, LPARAM lp) {
     WNDPROC base = shown.list_proc;
@@ -601,9 +623,12 @@ static bool controls(void) {
     const DWORD button = BS_OWNERDRAW | WS_TABSTOP, words = SS_NOPREFIX | SS_EDITCONTROL;
     const DWORD list = LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_NOCOLUMNHEADER | LVS_SINGLESEL |
                        LVS_SHOWSELALWAYS | WS_TABSTOP;
-    bool ok = control(WC_LISTVIEWW, "Agent changes", list, ID_ENTRIES) &&
-              control(L"STATIC", "", SS_OWNERDRAW, ID_SENTENCE) &&
-              control(L"STATIC", "", SS_OWNERDRAW, ID_STATE) &&
+    /* a static of no size before a list is the name a screen reader gives it */
+    bool ok = control(L"STATIC", "Agent changes", words, ID_ENTRIES_LABEL) &&
+              control(WC_LISTVIEWW, "Agent changes", list, ID_ENTRIES) &&
+              control(L"STATIC", "", words, ID_SENTENCE) &&
+              control(L"STATIC", "", words, ID_STATE) &&
+              control(L"STATIC", "What changed", words, ID_CHANGES_LABEL) &&
               control(WC_LISTVIEWW, "What changed", list, ID_CHANGES) &&
               control(L"BUTTON", "Undo this change", button, ID_UNDO) &&
               control(L"BUTTON", "Clear history\xe2\x80\xa6", button, ID_CLEAR) &&
@@ -621,6 +646,9 @@ static bool controls(void) {
         ok = SendMessageW(item(lists[i]), LVM_INSERTCOLUMNW, 0, (LPARAM)&column) == 0;
         SendMessageW(item(lists[i]), LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
     }
+    int lines[] = {ID_SENTENCE, ID_STATE};
+    for (int i = 0; ok && i < 2; i++)
+        shown.words_proc = (WNDPROC)SetWindowLongPtrW(item(lines[i]), GWLP_WNDPROC, (LONG_PTR)words_proc);
     if (ok) shown.list_proc = (WNDPROC)SetWindowLongPtrW(item(ID_CHANGES), GWLP_WNDPROC, (LONG_PTR)changes_proc);
     if (active) DeactivateActCtx(0, cookie);
     return ok;

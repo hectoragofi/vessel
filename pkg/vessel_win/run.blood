@@ -87,8 +87,6 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
     let shown: Vec<str> = []
     let closing: bool = false
     let view = HistoryView.new()
-    // Whether the last turn kept agents waiting, so that a busy page can't shut them out.
-    let held: bool = false
     loop {
         let wait: i64 = if !closing && endpoint.connections() > 0 { CONNECTED_MS } else { IDLE_MS }
         let event: Event = try {
@@ -99,10 +97,6 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
                 break
             }
         }
-        // A reply to the page only leaves while the window's messages are being taken, and an agent's
-        // call can block that for long. So the turn that answers the page takes no agent's call.
-        let hold: bool = !held && event is .Message(_)
-        held = hold
         match event {
             // Whatever the page sends is the page's: no message can name another caller.
             .Message(bytes) => {
@@ -137,7 +131,7 @@ priv fn serve(mut server: vessel.Server, mut endpoint: vessel_mcp.Endpoint, titl
         if closing {
             let expired = server.expire()
             deliver(expired.messages.view_of())
-        } else if !hold {
+        } else {
             let polled = endpoint.poll(mut server)
             deliver(polled.messages.view_of())
             for id in polled.approvals { show(mut server, id, mut shown) }
