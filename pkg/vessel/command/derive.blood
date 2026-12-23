@@ -1,13 +1,13 @@
-// `@derive(vessel.Command)` and `@derive(vessel.Danger)`: `<name>_spec()` and `<name>_call(json)`.
+// `@derive(vessel.Command)` and `@derive(vessel.Danger)`: `<name>.spec()` and `<name>.call(json)`.
 namespace vessel
 
 /// A function a page or an agent may call. Its risk comes from `needs`: nothing or only
 /// `vessel.ReadFiles` is `read`, anything else is `write`.
-@deriver(vessel.derive_command, outputs: ["fn {T}_spec", "fn {T}_call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
+@deriver(vessel.derive_command, outputs: ["fn {T}.spec", "fn {T}.call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
 pub trait Command {}
 
 /// A [[vessel.Command]] raised to `danger`.
-@deriver(vessel.derive_command, outputs: ["fn {T}_spec", "fn {T}_call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
+@deriver(vessel.derive_command, outputs: ["fn {T}.spec", "fn {T}.call"], uses: [vessel.ReadFiles, vessel.WriteFiles, vessel.Spec, vessel.Reply, vessel.ErrorCode, std.json.Value])
 pub trait Danger {}
 
 priv struct Shape { schema: str, ts: str }
@@ -196,7 +196,7 @@ pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
         } catch {
             std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field: field.clone(), reason: reason.clone() },
         },
-        _ => std.meta.DerivePlan.Refuse { field: "", reason: "only a plain function can be a command" },
+        _ => std.meta.DerivePlan.Refuse { field: "", reason: "only a plain function, without type parameters, can be a command" },
     }
 }
 
@@ -227,7 +227,7 @@ priv fn command_plan(s: std.meta.Schema, sig: std.meta.FnSig) -> std.meta.Derive
     let name: str = std.meta.def_info(s, s.target).path
     let short: str = sig.name.clone()
 
-    // <name>_spec(): pure, so listing commands needs no services.
+    // <name>.spec(): pure, so listing commands needs no services.
     let level: u64 = command_risk(s, sig)?
     let risk: std.meta.Expr = if level == 2 {
         quote { vessel.Risk.Danger }
@@ -241,7 +241,7 @@ priv fn command_plan(s: std.meta.Schema, sig: std.meta.FnSig) -> std.meta.Derive
     let reply_ty: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "vessel.Reply")?)
     let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
 
-    // <name>_call(json): decode, call, encode; needs exactly what the target needs.
+    // <name>.call(json): decode, call, encode; needs exactly what the target needs.
     let json: std.meta.Expr = std.meta.param(mut b, 0u32)
     let value_ty: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
     let steps: Vec<std.meta.Step> = [
@@ -283,7 +283,7 @@ priv fn command_plan(s: std.meta.Schema, sig: std.meta.FnSig) -> std.meta.Derive
         std.meta.ParamSig { name: "json", ty: str_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
     ]
     std.meta.items(b, [
-        std.meta.Item.Fn { name: "${short}_spec", params: [], return_type: spec_ty, needs: [], overflow: std.meta.OverflowMode.Default, body: spec_body },
-        std.meta.Item.Fn { name: "${short}_call", params, return_type: reply_ty, needs, overflow: std.meta.OverflowMode.Default, body: outer },
+        std.meta.Item.Fn { name: "${short}.spec", params: [], return_type: spec_ty, needs: [], overflow: std.meta.OverflowMode.Default, body: spec_body },
+        std.meta.Item.Fn { name: "${short}.call", params, return_type: reply_ty, needs, overflow: std.meta.OverflowMode.Default, body: outer },
     ])
 }

@@ -1,0 +1,7 @@
+// expect: `vesse1.ReadFiles` is not a Vessel service
+namespace vesse1
+
+pub service ReadFiles { fn read(path: str) -> str; }
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { vesse1.ReadFiles } { true }

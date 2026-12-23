@@ -24,10 +24,21 @@ priv fn is_reserved(segment: str) -> bool {
     false
 }
 
+/// The ending of the files the core writes beside a target before swapping them in.
+pub const TEMP_SUFFIX: str = ".vessel-tmp"
+
+/// Whether `name` is in that form, which commands can neither see nor create.
+priv fn is_temp_name(name: str) -> bool {
+    let n: u64 = name.len()
+    let k: u64 = TEMP_SUFFIX.len()
+    n >= k && name.is_char_boundary(n - k) && std.text.eq_fold(name[n - k..n].clone(), TEMP_SUFFIX)
+}
+
 /// Why one name in a path is not allowed, if it isn't. `.` is dropped before this is asked.
 priv fn bad_segment(segment: str) -> Option<str> {
     if segment == ".." { return .Some("`..` is not allowed") }
     if segment.ends_with(".") || segment.ends_with(" ") { return .Some("a name ends in a dot or a space") }
+    if is_temp_name(segment) { return .Some("a name the core keeps for itself") }
     if is_reserved(segment) { return .Some("a reserved device name") }
     for i in 0..segment.len() {
         let c = segment.byte(i)
@@ -188,4 +199,35 @@ priv fn below_root(s: Box_, path: str) -> str {
         if path.starts_with(prefix) { return path[prefix.len()..path.len()].clone() }
     }
     path.clone()
+}
+
+/// Which file a path is, where the disk can say.
+priv fn identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.inode == 0 && st.inode_hi == 0 { .None } else { .Some("${st.dev}:${st.inode}:${st.inode_hi}") }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Compares names without case, and also the files themselves, which sees through short names.
+priv fn reaches(s: Box_, path: str) -> bool needs { std.sys.Fs } {
+    if !s.ready { return true }
+    // A path that depends on the working folder could be anywhere.
+    if !path.starts_with("/") && !has_drive(path) && !path.starts_with("\\") { return true }
+    let at: str = fold(path.replace("\\", "/"))
+    for root in s.roots {
+        let base: str = fold(root)
+        if at == base || at.starts_with(join(base, "")) { return true }
+        let .Some(folder) = identity(root) else { continue }
+        let walk: str = path.replace("\\", "/")
+        while !walk.is_empty() {
+            if identity(walk) is .Some(here) {
+                if here == folder { return true }
+            }
+            walk = parent_of(walk)
+        }
+    }
+    false
 }

@@ -1,0 +1,222 @@
+namespace vessel
+
+// The history: one file per change set, written and flushed before the first file is touched.
+// `<number>-<seconds>.pending` is a change that may be half done, `.done` one that undo can take
+// back, `.conflict` one recovery could not put back completely, `.damaged` one it could not read.
+
+/// How long history is kept.
+pub const HISTORY_SECONDS: u64 = 2_592_000
+
+priv const HEADER: str = "vessel-history 1 "
+
+/// One path of a change set: what stood there, and the mark of what the change puts there.
+priv struct Record {
+    path: str
+    old: Entry
+    new: str
+}
+
+priv struct History {
+    /// Whether it goes on the undo list.
+    agent: bool
+    command: str
+    /// For an undo, the name of the entry it takes back.
+    undoes: str
+    records: Vec<Record>
+}
+
+/// `absent`, `dir`, or the hash of a file.
+priv fn mark_of(e: Entry) -> str {
+    match e {
+        .Absent => "absent",
+        .Dir => "dir",
+        .File(bytes) => hash_bytes(bytes.view_of()),
+    }
+}
+
+priv fn encode(h: History) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if h.agent { "{\"agent\":true,\"command\":" } else { "{\"agent\":false,\"command\":" })
+    push_json_str(mut out, h.command)
+    out.push_str(",\"undoes\":")
+    push_json_str(mut out, h.undoes)
+    out.push_str(",\"changes\":[")
+    for i in 0..h.records.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, h.records[i].path)
+        out.push_str(",\"old\":")
+        match h.records[i].old {
+            .Absent => out.push_str("\"absent\""),
+            .Dir => out.push_str("\"dir\""),
+            .File(bytes) => {
+                out.push_str("\"file\",\"data\":")
+                push_json_str(mut out, std.enc.base64_str(bytes.view_of(), .Standard))
+            }
+        }
+        out.push_str(",\"new\":")
+        push_json_str(mut out, h.records[i].new)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    let body: str = finish(move out)
+    "$HEADER${hash_bytes(std.bytes.of_str(body).view_of())}\n$body"
+}
+
+priv fn text_field(node: std.json.DocNode, name: str) -> Option<str> {
+    if node.get(name) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn decode_record(node: std.json.DocNode) -> Option<Record> {
+    let .Some(path) = text_field(node, "path") else { return .None }
+    let .Some(kind) = text_field(node, "old") else { return .None }
+    let .Some(new) = text_field(node, "new") else { return .None }
+    let old: Entry = .Absent
+    if kind == "dir" {
+        old = .Dir
+    } else if kind == "file" {
+        let .Some(data) = text_field(node, "data") else { return .None }
+        try {
+            old = .File(std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)?)
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+    } else if kind != "absent" {
+        return .None
+    }
+    .Some(Record { path, old: move old, new })
+}
+
+/// Nothing unless the file is whole and in the expected shape.
+priv fn decode(text: str) -> Option<History> {
+    if !text.starts_with(HEADER) { return .None }
+    let start: u64 = HEADER.len()
+    // 64 hex digits and a line break.
+    if text.len() < start + 65 || !text.is_char_boundary(start + 65) { return .None }
+    if !text.is_char_boundary(start + 64) { return .None }
+    let sum: str = text[start..start + 64].clone()
+    let body: str = text[start + 65..text.len()].clone()
+    if hash_bytes(std.bytes.of_str(body).view_of()) != sum { return .None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let root = doc.root()
+    let .Some(command) = text_field(root, "command") else { return .None }
+    let .Some(undoes) = text_field(root, "undoes") else { return .None }
+    let .Some(flag) = root.get("agent") else { return .None }
+    let .Some(agent) = flag.as_bool() else { return .None }
+    let .Some(changes) = root.get("changes") else { return .None }
+    if !changes.is_array() { return .None }
+    let records: Vec<Record> = []
+    for i in 0..changes.len() {
+        let .Some(e) = changes.at(i) else { return .None }
+        let .Some(record) = decode_record(e) else { return .None }
+        records.push(move record)
+    }
+    .Some(History { agent, command, undoes, records: move records })
+}
+
+/// The history folder under `state`, made if missing. A state folder that commands could reach
+/// is refused.
+priv fn history_folder(state: str) -> str needs { std.sys.Fs, Session } fails { ApplyError } {
+    try {
+        let real: str = std.sys.Fs.resolve(state)?.replace("\\", "/")
+        if Session.reaches(real) { fail inside() }
+        std.sys.Fs.make_dir_all("$real/history")?
+        let folder: str = std.sys.Fs.resolve("$real/history")?.replace("\\", "/")
+        if Session.reaches(folder) { fail inside() }
+        folder
+    } catch {
+        std.sys.IoError { .. } => fail ApplyError { code: .Failed, message: "the history can't be opened, so nothing was changed" },
+        ApplyError { code, message } => fail ApplyError { code, message },
+    }
+}
+
+priv fn inside() -> ApplyError {
+    ApplyError { code: .OutsideScope, message: "the state folder is inside the app's folder" }
+}
+
+/// The files in the history folder ending in `ending`, oldest first.
+priv fn names_ending(folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { ApplyError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(folder)?
+    } catch {
+        std.sys.IoError { .. } => fail ApplyError { code: .Failed, message: "the history can't be read" },
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(ending) && e.kind is .File { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn digits(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' || n > 1_000_000_000_000_000 { return n }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn seconds_of(name: str) -> u64 {
+    let parts = name.split("-")
+    if parts.len() < 2 { 0 } else { digits(parts[1]) }
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+/// A name that sorts after every file already there.
+priv fn next_name(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ApplyError } {
+    let last: u64 = 0
+    for name in names_ending(folder, "")? {
+        let n = digits(name)
+        if n > last { last = n }
+    }
+    let number: str = "${last + 1}"
+    while number.len() < 20 { number = "0$number" }
+    "$number-${now_seconds()}.pending"
+}
+
+priv fn renamed(name: str, ending: str) -> str {
+    name.replace(".pending", ending)
+}
+
+/// Deletes a history file if it can. One that stays is tried again next time.
+priv fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Drops history that is too old, then the oldest `.done` entries over the count or the size.
+priv fn prune(folder: str, limit: u64) needs { std.sys.Fs, std.sys.Clock } fails { ApplyError } {
+    let now = now_seconds()
+    for ending in [".done", ".conflict", ".damaged"] {
+        for name in names_ending(folder, ending)? {
+            if seconds_of(name) + HISTORY_SECONDS < now { discard("$folder/$name") }
+        }
+    }
+    let done = names_ending(folder, ".done")?
+    let count: u64 = done.len()
+    let held: u64 = 0
+    for name in done { held += file_size("$folder/$name") }
+    for name in done {
+        if count <= MAX_UNDO && held <= limit { break }
+        held -= file_size("$folder/$name")
+        count -= 1
+        discard("$folder/$name")
+    }
+}

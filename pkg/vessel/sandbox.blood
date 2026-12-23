@@ -37,6 +37,27 @@ pub struct Moved {
     pub to: str
 }
 
+/// How many things one call may look at. Each is checked again before its changes are applied.
+pub const MAX_READS: u64 = 10_000
+
+/// What a command asked about a path.
+@derive(std.Eq, Copy)
+pub enum Looked {
+    /// Whether something stands there, and whether it is a file or a folder.
+    Kind
+    /// What a file holds.
+    Content
+    /// The names and kinds in a folder.
+    Listing
+}
+
+/// Something a command relied on: what it saw on disk, as a mark. No file contents are kept.
+pub struct Seen {
+    pub path: str
+    pub looked: Looked
+    pub mark: str
+}
+
 /// Why a call must be thrown away whatever the command returned.
 pub struct Violation {
     pub code: ErrorCode
@@ -46,6 +67,7 @@ pub struct Violation {
 pub struct Recording {
     pub changes: Vec<Change>
     pub moves: Vec<Moved>
+    pub reads: Vec<Seen>
     pub violation: Option<Violation>
     /// The app's commands proved they run on this sandbox.
     pub wired: bool
@@ -58,6 +80,7 @@ priv struct Box_ {
     /// Set once the roots have been resolved.
     ready: bool = false
     nodes: Map<str, Change>
+    reads: Map<str, Seen>
     moves: Vec<Moved>
     violation: Option<Violation> = .None
     wired: bool = false
@@ -65,7 +88,7 @@ priv struct Box_ {
 }
 
 priv fn new_box(move roots: Vec<str>, insensitive: bool) -> std.sync.Shared<std.sync.Mutex<Box_>> {
-    std.sync.Shared.new_mutex<Box_>(Box_ { roots: move roots, insensitive, nodes: Map.new(), moves: [] })
+    std.sync.Shared.new_mutex<Box_>(Box_ { roots: move roots, insensitive, nodes: Map.new(), reads: Map.new(), moves: [] })
 }
 
 /// Records why the call is refused and answers the error the command sees.
@@ -119,6 +142,50 @@ priv fn disk_kind(mut s: Box_, path: str) -> std.sys.FileKind needs { std.sys.Fs
     fail refuse(mut s, .OutsideScope, "links and special files are not allowed", path)
 }
 
+priv fn kind_mark(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "absent" }
+    let kind = std.sys.Fs.stat(path)?.kind
+    if kind is .Dir { "dir" } else if kind is .File { "file" } else { "other" }
+}
+
+priv fn listing_mark(entries: [std.sys.DirEntry]) -> str {
+    let names: Vec<str> = []
+    for e in entries {
+        if is_temp_name(e.name) { continue }
+        let kind: str = if e.kind is .Dir { "d" } else if e.kind is .File { "f" } else { "o" }
+        // `/` can't be part of a name.
+        names.push("${e.name}/$kind")
+    }
+    names.sort()
+    hash_bytes(std.bytes.of_str(std.text.join(names, "/")).view_of())
+}
+
+/// What stands at `path` now, in the terms `looked` asks about.
+priv fn observe(looked: Looked, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = kind_mark(path)?
+    match looked {
+        .Kind => kind,
+        .Content => if kind == "file" { hash_bytes(std.sys.Fs.read(path)?.view_of()) } else { kind },
+        .Listing => if kind == "dir" { listing_mark(std.sys.Fs.list(path)?.view_of()) } else { kind },
+    }
+}
+
+/// Remembers what a rehearsed command saw on disk. The first sight counts.
+priv fn note(mut s: Box_, looked: Looked, path: str, mark: str) fails { std.sys.IoError } {
+    if s.mode != .Rehearse { return }
+    let letter: str = match looked { .Kind => "k", .Content => "c", .Listing => "l" }
+    let k = "$letter${key_of(s, path)}"
+    if s.reads.get_view(k).is_some() { return }
+    if s.reads.len() >= MAX_READS {
+        fail refuse(mut s, .Failed, "the call reads too many files to check again", path)
+    }
+    s.reads.insert(k, Seen { path: path.clone(), looked, mark: mark.clone() })
+}
+
+priv fn note_kind(mut s: Box_, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.mode == .Rehearse { note(mut s, .Kind, path, kind_mark(path)?)? }
+}
+
 priv fn disk_entry(mut s: Box_, path: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return .Absent }
     let kind = disk_kind(mut s, path)?
@@ -129,12 +196,14 @@ priv fn disk_entry(mut s: Box_, path: str) -> Entry needs { std.sys.Fs } fails {
 priv fn is_absent(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let k = key_of(s, path)
     if s.nodes.get_view(k) is .Some(c) { return c.after is .Absent }
+    note_kind(mut s, path)?
     !std.sys.Fs.exists(path)?
 }
 
 priv fn is_dir(mut s: Box_, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let k = key_of(s, path)
     if s.nodes.get_view(k) is .Some(c) { return c.after is .Dir }
+    note_kind(mut s, path)?
     if !std.sys.Fs.exists(path)? { return false }
     disk_kind(mut s, path)? is .Dir
 }
@@ -148,9 +217,17 @@ priv fn sb_read(mut s: Box_, path: str) -> Vec<u8> needs { std.sys.Fs } fails { 
             .Absent => fail not_found(path),
         }
     }
-    if !std.sys.Fs.exists(path)? { fail not_found(path) }
-    if disk_kind(mut s, path)? is .Dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
-    std.sys.Fs.read(path)?
+    if !std.sys.Fs.exists(path)? {
+        note_kind(mut s, path)?
+        fail not_found(path)
+    }
+    if disk_kind(mut s, path)? is .Dir {
+        note_kind(mut s, path)?
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if s.mode == .Rehearse { note(mut s, .Content, path, hash_bytes(bytes.view_of()))? }
+    bytes
 }
 
 priv fn sb_info(mut s: Box_, path: str) -> FileInfo needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -162,8 +239,13 @@ priv fn sb_info(mut s: Box_, path: str) -> FileInfo needs { std.sys.Fs } fails {
             .Absent => fail not_found(path),
         }
     }
-    if !std.sys.Fs.exists(path)? { fail not_found(path) }
+    if !std.sys.Fs.exists(path)? {
+        note_kind(mut s, path)?
+        fail not_found(path)
+    }
     let is_folder: bool = disk_kind(mut s, path)? is .Dir
+    // The size tells something about the contents.
+    if s.mode == .Rehearse { note(mut s, .Content, path, observe(.Content, path)?)? }
     let st = std.sys.Fs.stat(path)?
     FileInfo { is_dir: is_folder, size: if is_folder { 0 } else { st.len }, modified_ns: st.modified.ns }
 }
@@ -178,7 +260,10 @@ priv fn sb_list(mut s: Box_, dir: str) -> Vec<FileEntry> needs { std.sys.Fs } fa
         .None => true,
     }
     if on_disk {
-        for e in std.sys.Fs.list(dir)? {
+        let entries = std.sys.Fs.list(dir)?
+        note(mut s, .Listing, dir, listing_mark(entries.view_of()))?
+        for e in entries {
+            if is_temp_name(e.name) { continue }
             let k = key_of(s, "$dir/${e.name}")
             found.insert(k, FileEntry { name: e.name.clone(), is_dir: e.kind is .Dir })
         }
@@ -312,17 +397,33 @@ priv fn sb_take(mut s: Box_) -> Recording {
     let keys: Vec<str> = s.nodes.keys_view().to_vec()
     for k in keys {
         if s.nodes.remove(k) is .Some(c) {
-            if c.before != c.after { changes.push(move c) }
+            if c.before != c.after {
+                changes.push(move c)
+            } else {
+                // Left as it was, but the command's result assumes it stays so.
+                let looked: Looked = if c.before is .File(_) { .Content } else { .Kind }
+                let mark: str = match c.before {
+                    .Absent => "absent",
+                    .Dir => "dir",
+                    .File(bytes) => hash_bytes(bytes.view_of()),
+                }
+                let _ = try note(mut s, looked, c.path, mark)
+            }
         }
     }
     changes.sort_by { a, b => a.path.cmp(b.path) }
     let moves = std.mem.replace(mut s.moves, [])
+    let reads: Vec<Seen> = []
+    let seen: Vec<str> = s.reads.keys_view().to_vec()
+    for k in seen {
+        if s.reads.remove(k) is .Some(r) { reads.push(move r) }
+    }
     let violation = std.mem.replace(mut s.violation, .None)
     let wired = s.wired
     s.wired = false
     s.held = 0
     s.mode = .Closed
-    Recording { changes: move changes, moves: move moves, violation: move violation, wired }
+    Recording { changes: move changes, moves: move moves, reads: move reads, violation: move violation, wired }
 }
 
 /// Controls [[vessel.Files]]. Only the core uses it.
@@ -335,6 +436,9 @@ pub service Session {
     fn locate(path: str) -> str fails { std.sys.IoError };
     /// A canonical path as written from the app's folder, for events and the log.
     fn relative(path: str) -> str;
+    /// Whether a resolved path is one of the app's folders or inside one. True if that can't be
+    /// told. For the folders commands must never reach.
+    fn reaches(path: str) -> bool;
 }
 
 /// The app's files for one command at a time. `roots[0]` is the folder relative paths start in,
@@ -358,6 +462,9 @@ pub layer Files(move roots: Vec<str>, insensitive: bool): ReadFiles, WriteFiles,
     }
     fn relative(path: str) -> str {
         std.sync.Shared.with_mutex<Box_, str>(st) { mut s => below_root(s, path) }
+    }
+    fn reaches(path: str) -> bool {
+        std.sync.Shared.with_mutex<Box_, bool>(st) { mut s => reaches(s, path) }
     }
 
     fn read(path: str) -> Vec<u8> fails { FileError } {

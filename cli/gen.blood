@@ -1,0 +1,308 @@
+// What `vessel gen` decides, with no files or processes: checking the command package's manifest,
+// reading `blood map`, and writing the Blood and TypeScript files.
+namespace vessel_cli
+
+/// Longest command name the wire protocol takes.
+pub const MAX_NAME: u64 = 128
+
+/// Why `vessel gen` stopped.
+pub struct Problem { pub message: str }
+
+/// The package name and every reason this manifest may not hold commands.
+pub struct Manifest {
+    pub name: str
+    pub problems: Vec<str>
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The manifest as words, one-character marks and `"` followed by a string's text. Comments go.
+priv fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == '/' && i + 1 < b.len && b[i + 1] == '/' {
+            while i < b.len && b[i] != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < b.len && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < b.len && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 2
+        } else if c == '"' {
+            let start: u64 = i + 1
+            i += 1
+            while i < b.len && b[i] != '"' {
+                if b[i] == '\\' { i += 1 }
+                i += 1
+            }
+            let end: u64 = if i < b.len { i } else { b.len }
+            out.push("\"${text[start..end]}")
+            i += 1
+        } else if is_word(c) {
+            let start: u64 = i
+            while i < b.len && is_word(b[i]) { i += 1 }
+            out.push(text[start..i].clone())
+        } else {
+            if c == '{' || c == '}' || c == '[' || c == ']' || c == '(' || c == ')' || c == ':' || c == '@' {
+                out.push(text[i..i + 1].clone())
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// The second lock of docs/PLAN.md: a command package says `caps: []` and declares no FFI.
+pub fn read_manifest(text: str) -> vessel_cli.Manifest {
+    let t: Vec<str> = tokens(text)
+    let name: str = ""
+    let problems: Vec<str> = []
+    let depth: i64 = 0
+    let empty_caps: bool = false
+    let caps_seen: u64 = 0
+    for i in 0..t.len() {
+        let w: str = t[i].clone()
+        if w == "{" || w == "[" || w == "(" { depth += 1 }
+        if w == "}" || w == "]" || w == ")" { depth -= 1 }
+        if w == "ffi" || w == "allow_ffi" || w == "allow_callbacks" || w == "grants" {
+            problems.push("package.blood has `$w`: a command package may not use FFI")
+        }
+        if depth != 1 || i + 2 >= t.len() || t[i + 1] != ":" { continue }
+        if w == "name" && t[i + 2].starts_with("\"") { name = t[i + 2][1..t[i + 2].len()].clone() }
+        if w == "caps" {
+            caps_seen += 1
+            empty_caps = i + 3 < t.len() && t[i + 2] == "[" && t[i + 3] == "]"
+        }
+    }
+    if caps_seen != 1 || !empty_caps {
+        problems.push("package.blood must say `caps: []`, so no command can provide the real file system")
+    }
+    if name.is_empty() { problems.push("package.blood has no `name`") }
+    Manifest { name, problems: move problems }
+}
+
+/// What this source file declares that only FFI needs. The compiler refuses a call to C from a
+/// `caps: []` package, but lets an unused `extern` or an `@export` through.
+pub fn ffi_problems(file: str, text: str) -> Vec<str> {
+    let t: Vec<str> = tokens(text)
+    let out: Vec<str> = []
+    for i in 0..t.len() {
+        if t[i] == "extern" { out.push("$file declares `extern`: a command package may not use FFI") }
+        if t[i] == "@" && i + 1 < t.len() && (t[i + 1] == "export" || t[i + 1] == "c_fn") {
+            out.push("$file declares `@${t[i + 1]}`: a command package may not use FFI")
+        }
+    }
+    out
+}
+
+/// The command names in the JSON of `blood --json map --sig`: every `impl vessel.Command for x`
+/// and `impl vessel.Danger for x` outside test files. Sorted.
+pub fn commands_in_map(json: str) -> Vec<str> fails { vessel_cli.Problem } {
+    let names: Vec<str> = []
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse(json)?
+        let root = doc.root()
+        let .Some(sigs) = root.get("sigs") else { fail Problem { message: "`blood map` gave no `sigs`" } }
+        if !sigs.is_array() { fail Problem { message: "`blood map` gave no `sigs`" } }
+        let rows = sigs.elems()
+        while rows.next(sigs) is .Some(row) {
+            let sig: str = field(row, "sig")
+            if field(row, "kind") != "impl" || field(row, "file").ends_with("_tests.blood") { continue }
+            for prefix in ["impl vessel.Command for ", "impl vessel.Danger for "] {
+                if sig.starts_with(prefix) { names.push(sig[prefix.len()..sig.len()].clone()) }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Problem { message: "`blood map` did not print JSON" },
+        _ => ?,
+    }
+    names.sort()
+    names
+}
+
+priv fn field(row: std.json.DocNode, key: str) -> str {
+    if row.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+/// Namespace, dot, function, in ASCII letters, digits and `_`.
+pub fn name_problem(name: str) -> Option<str> {
+    if name.len() > MAX_NAME { return .Some("`$name` is longer than 128 bytes") }
+    let parts = name.split(".")
+    if parts.len() < 2 { return .Some("`$name` is not namespace.function") }
+    for p in parts {
+        if p.is_empty() { return .Some("`$name` has an empty part") }
+        let b: [u8] = p
+        for i in 0..b.len {
+            if !is_word(b[i]) { return .Some("`$name` has a character other than letters, digits, `_` and `.`") }
+        }
+    }
+    .None
+}
+
+/// Every bad or repeated name. `names` must be sorted.
+pub fn name_problems(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        if name_problem(names[i]) is .Some(p) { out.push(p.clone()) }
+        if i > 0 && names[i] == names[i - 1] { out.push("two commands are called `${names[i]}`") }
+    }
+    out
+}
+
+/// What one command's spec said.
+pub struct Command {
+    pub name: str
+    pub services: Vec<str>
+    pub ts_args: str
+    pub ts_value: str
+}
+
+priv fn header(ns: str) -> str {
+    "// Generated by `vessel gen`. Do not edit.\nnamespace $ns\n"
+}
+
+/// The layer's name: the package's, with `App`.
+pub fn app_of(package: str) -> str {
+    let ns: str = namespace_of(package)
+    let root: str = ns[0..ns.len() - ".vessel_gen".len()].clone()
+    "$root.App"
+}
+
+/// The namespace of the generated file, from the package name.
+pub fn namespace_of(package: str) -> str {
+    let out: str = ""
+    let b: [u8] = package
+    for i in 0..b.len {
+        if is_word(b[i]) || b[i] == '.' { out.push(package[i..i + 1]) } else { out.push("_") }
+    }
+    out.push(".vessel_gen")
+    out
+}
+
+/// The file with no commands. It is written before the first load, because the app's `main`
+/// already names the layer and the workspace would not load without it.
+pub fn render_stub(ns: str, app: str) -> str { render_blood(ns, app, []) }
+
+/// The file the type dump reads: `specs()` is real, `invoke` and the layer are placeholders.
+pub fn render_specs(ns: str, app: str, names: [str]) -> str {
+    let out: str = specs_of(ns, names)
+    out.push(rest_of(app, [], []))
+    out
+}
+
+/// `specs()`, `invoke()` and the `<package>.App` layer the core runs. `commands` must be sorted by name.
+pub fn render_blood(ns: str, app: str, commands: [vessel_cli.Command]) -> str {
+    let names: Vec<str> = []
+    let services: Vec<str> = []
+    for c in commands {
+        names.push(c.name.clone())
+        for s in c.services {
+            if !services.contains(s) { services.push(s.clone()) }
+        }
+    }
+    services.sort()
+    let out: str = specs_of(ns, names.view_of())
+    out.push(rest_of(app, names.view_of(), services.view_of()))
+    out
+}
+
+priv fn specs_of(ns: str, names: [str]) -> str {
+    let out: str = header(ns)
+    out.push("\n/// Every command, sorted by name.\npub fn specs() -> Vec<vessel.Spec> {\n    [\n")
+    for n in names { out.push("        ${n}.spec(),\n") }
+    out.push("    ]\n}\n")
+    out
+}
+
+/// `invoke()` and the layer. `services` is what the commands need, sorted.
+priv fn rest_of(app: str, names: [str], services: [str]) -> str {
+    let held: Vec<str> = []
+    for s in services { held.push(s.clone()) }
+    let needs: str = if held.is_empty() { "" } else { " needs { ${std.text.join(held, ", ")} }" }
+    let out: str = ""
+    out.push("\n/// Runs the command called `name` with a JSON object of arguments.\n")
+    out.push("pub fn invoke(name: str, args: str) -> vessel.Reply$needs {\n    match name {\n")
+    for n in names { out.push("        \"$n\" => ${n}.call(args),\n") }
+    out.push("        _ => vessel.unknown_command(),\n    }\n}\n")
+
+    // `probe` reads, so the layer needs `ReadFiles` even when no command does.
+    if !held.contains("vessel.ReadFiles") { held.push("vessel.ReadFiles") }
+    held.sort()
+    out.push("\n/// The app's commands. Provide it inside `vessel.Files(..)`.\n")
+    out.push("pub layer $app: vessel.App needs { ${std.text.join(held, ", ")} } {\n")
+    out.push("    fn commands() -> Vec<vessel.Spec> { specs() }\n")
+    out.push("    fn probe() { vessel.prove() }\n")
+    out.push("    fn run(name: str, args: str) -> vessel.Reply { invoke(name, args) }\n}\n")
+    out
+}
+
+/// The command map of js/README.md.
+pub fn render_ts(commands: [vessel_cli.Command]) -> str {
+    let out: str = "// Generated by `vessel gen`. Do not edit.\n"
+    if commands.is_empty() {
+        out.push("export type Commands = Record<never, never>;\n")
+        return out
+    }
+    out.push("export type Commands = {\n")
+    for c in commands {
+        out.push("  \"${c.name}\": { args: ${c.ts_args}; value: ${c.ts_value} };\n")
+    }
+    out.push("};\n")
+    out
+}
+
+/// Marks a line of the type dump.
+priv const MARK: str = "VESSELGEN\t"
+
+/// A temporary test that prints each spec, so the types come from the derive and nowhere else.
+pub fn render_dump_test(ns: str) -> str {
+    let out: str = header(ns)
+    out.push("\ntest \"vessel gen type dump\" {\n    for s in specs() {\n")
+    out.push(r#"        let _ = dbg("VESSELGEN\t${s.name}\t${std.text.join(s.services, ",")}\t${s.ts_args}\t${s.ts_value}\tEND")"#)
+    out.push("\n")
+    out.push("    }\n}\n")
+    out
+}
+
+/// The specs in the output of the dump test. Every name must be there exactly as `blood map` has it.
+pub fn read_dump(output: str, names: [str]) -> Vec<vessel_cli.Command> fails { vessel_cli.Problem } {
+    let found: Vec<vessel_cli.Command> = []
+    let lines = output.lines()
+    for n in names {
+        let got: bool = false
+        for line in lines {
+            let parts = line.split("\t")
+            if parts.len() != 6 || !parts[0].ends_with("VESSELGEN") || parts[1] != n { continue }
+            let services: Vec<str> = []
+            for s in parts[2].split(",") {
+                if !s.is_empty() { services.push(s.clone()) }
+            }
+            found.push(Command {
+                name: n.clone(), services: move services,
+                ts_args: parts[3].clone(), ts_value: parts[4].clone(),
+            })
+            got = true
+            break
+        }
+        if !got { fail Problem { message: "`$n` did not report its spec; its `.spec()` name may differ from `blood map`" } }
+    }
+    found
+}
+
+/// The names a generated file dispatches.
+pub fn dispatched(blood: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in blood.lines() {
+        let t: str = line.trim().clone()
+        if !t.starts_with("\"") { continue }
+        let parts = t.split("\"")
+        if parts.len() >= 3 && parts[2].trim().starts_with("=>") { out.push(parts[1].clone()) }
+    }
+    out
+}

@@ -1,0 +1,93 @@
+namespace vessel_cli
+
+priv fn problems(manifest: str) -> u64 { read_manifest(manifest).problems.len() }
+
+test "a command package says caps: [] and has no FFI" {
+    let good = read_manifest("// caps: [.Fs]\nPackage {\n    name: \"notes\"\n    caps: []\n    deps: [Dep { name: \"vessel\", caps: [.Fs] }]\n}\n")
+    assert good.problems.is_empty() && good.name == "notes"
+    assert problems("Package { name: \"n\" }") == 1
+    assert problems("Package { name: \"n\", caps: [.Fs] }") == 1
+    assert problems("Package { name: \"n\", deps: [Dep { name: \"v\", caps: [] }] }") == 1
+    assert problems("Package { name: \"n\", /* caps: [] */ }") == 1
+    assert problems("Package { name: \"n\", about: \"caps: []\" }") == 1
+    assert problems("Package { name: \"n\", caps: [], caps: [.Fs] }") == 1
+    assert problems("Package { name: \"n\", caps: [], ffi: Ffi {} }") == 1
+    assert problems("Package { name: \"n\", caps: [], deps: [Dep { name: \"v\", allow_ffi: true }] }") == 1
+}
+
+priv fn row(kind: str, file: str, sig: str) -> str {
+    "{\"kind\":\"$kind\",\"file\":\"$file\",\"sig\":\"$sig\"}"
+}
+
+test "only vessel's derives are commands, sorted, and test files don't count" {
+    let rows: Vec<str> = [
+        row("impl", "n/n.blood", "impl vessel.Danger for notes.wipe"),
+        row("impl", "n/n.blood", "impl vessel.Command for notes.save"),
+        row("impl", "n/n.blood", "impl fake.vessel.Command for notes.a"),
+        row("impl", "n/n.blood", "impl vessel.Commander for notes.b"),
+        row("impl", "n/n.blood", "impl std.Json for notes.NoteInfo"),
+        row("impl", "n/n_tests.blood", "impl vessel.Command for notes.only_in_tests"),
+        row("fn", "n/n.blood", "impl vessel.Command for notes.c"),
+    ]
+    let names = commands_in_map("{\"sigs\":[${std.text.join(rows, ",")}]}")?
+    assert names.len() == 2 && names[0] == "notes.save" && names[1] == "notes.wipe"
+    assert (try commands_in_map("not json")).is_err()
+    assert (try commands_in_map("{}")).is_err()
+}
+
+test "hostile and repeated names" {
+    assert name_problem("notes.save").is_none()
+    assert name_problem("notes.__proto__").is_none()
+    assert name_problem("a.b.c").is_none()
+    for bad in ["save", "notes.", ".save", "notes..save", "notes.sa\"ve", "notes.sa ve", "notes.r#match", "notes.save\n", "notes.é"] {
+        assert name_problem(bad).is_some()
+    }
+    let long: str = "n."
+    for _ in 0..126 { long.push("a") }
+    assert name_problem(long).is_none()
+    long.push("a")
+    assert name_problem(long).is_some()
+    assert name_problems(["a.b", "a.b"]).len() == 1
+    assert name_problems(["a.b", "a.c"]).is_empty()
+}
+
+priv fn sample() -> Vec<vessel_cli.Command> {
+    [
+        Command { name: "n.a", services: ["vessel.WriteFiles", "vessel.ReadFiles"], ts_args: "Record<string, never>", ts_value: "null" },
+        Command { name: "n.b", services: ["vessel.ReadFiles"], ts_args: "{ path: string }", ts_value: "number" },
+    ]
+}
+
+test "the generated text is the same every time and lists every command" {
+    let commands = sample()
+    let code: str = render_blood("n.vessel_gen", "n.App", commands.view_of())
+    assert code == render_blood("n.vessel_gen", "n.App", commands.view_of())
+    assert code.contains("needs { vessel.ReadFiles, vessel.WriteFiles }")
+    let listed = dispatched(code)
+    assert listed.len() == 2 && listed[0] == "n.a" && listed[1] == "n.b"
+    assert render_ts(commands.view_of()).contains("  \"n.b\": { args: { path: string }; value: number };\n")
+    assert render_ts([]).contains("Record<never, never>")
+    let empty: str = render_blood("n.vessel_gen", "n.App", [])
+    assert empty.contains("pub layer n.App: vessel.App needs { vessel.ReadFiles } {")
+    assert !empty.contains("-> vessel.Reply needs")
+}
+
+test "the type dump must name every command" {
+    let out: str = "f:1: VESSELGEN\tn.a\tvessel.ReadFiles\t{ p: string }\tnull\tEND\n"
+    let got = read_dump(out, ["n.a"])?
+    assert got.len() == 1 && got[0].ts_args == "{ p: string }" && got[0].services.len() == 1
+    assert (try read_dump(out, ["n.a", "n.b"])).is_err()
+}
+
+test "FFI declarations are found, but not in comments or strings" {
+    assert ffi_problems("a", "extern service Raw { }").len() == 1
+    assert ffi_problems("a", "@export(\"f\") pub fn f() {}").len() == 1
+    assert ffi_problems("a", "@c_fn fn f() {}").len() == 1
+    assert ffi_problems("a", "// extern\nfn export() -> str { \"@export extern\" }").is_empty()
+}
+
+test "the namespace comes from the package name" {
+    assert app_of("my-notes") == "my_notes.App"
+    assert namespace_of("notes") == "notes.vessel_gen"
+    assert namespace_of("my-notes") == "my_notes.vessel_gen"
+}

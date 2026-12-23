@@ -1,0 +1,7 @@
+// expect: duplicate_definition
+namespace notes
+
+pub fn notes.f.call() -> bool { true }
+
+@derive(vessel.Command)
+pub fn f() -> bool { true }

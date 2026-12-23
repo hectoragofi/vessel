@@ -1,0 +1,8 @@
+// expect: does not declare capability
+namespace notes
+
+@derive(vessel.Command)
+pub fn f() -> bool {
+    provide { std.sys.SystemFs } { let _ = std.sys.Fs.exists("x") ?? false }
+    true
+}

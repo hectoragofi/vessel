@@ -3,10 +3,10 @@ namespace demo
 // The app's own package wires the commands to Vessel.
 
 pub layer Commands: vessel.App needs { vessel.ReadFiles, vessel.WriteFiles } {
-    fn commands() -> Vec<vessel.Spec> { [cmds.touch_spec()] }
+    fn commands() -> Vec<vessel.Spec> { [cmds.touch.spec()] }
     fn probe() { vessel.prove() }
     fn run(name: str, args: str) -> vessel.Reply {
-        if name == "cmds.touch" { cmds.touch_call(args) } else { vessel.unknown_command() }
+        if name == "cmds.touch" { cmds.touch.call(args) } else { vessel.unknown_command() }
     }
 }
 
@@ -17,7 +17,7 @@ test "a derived command in a caps [] package runs through the core" {
         std.sys.write_text("/data/log", "")?
         provide { vessel.Files(["/app"], false) } {
             provide { demo.Commands } {
-                let server = vessel.Server.new("/data/log")
+                let server = vessel.Server.new("/data/log", "/data/state")
                 let text = r#"{"v":1,"id":"1","cmd":"cmds.touch","args":{"path":"a"}}"#
                 let r = server.handle(.Ui, std.bytes.of_str(text).view_of())
                 assert r.messages[0] == r#"{"v":1,"id":"1","ok":true,"value":true}"#

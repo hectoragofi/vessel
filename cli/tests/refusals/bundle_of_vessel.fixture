@@ -1,0 +1,7 @@
+// expect: `notes.Both` is not a Vessel service
+namespace notes
+
+pub bundle Both = { vessel.ReadFiles, vessel.WriteFiles }
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { notes.Both } { true }

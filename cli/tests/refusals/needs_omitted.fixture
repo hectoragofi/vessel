@@ -1,0 +1,5 @@
+// expect: service_wiring
+namespace notes
+
+@derive(vessel.Command)
+pub fn f(path: str) -> bool fails { vessel.FileError } { vessel.ReadFiles.exists(path)? }

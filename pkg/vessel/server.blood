@@ -6,6 +6,10 @@ pub const APPROVAL_NS: u64 = 600_000_000_000
 pub const MAX_PENDING: u64 = 16
 /// Most finished approvals remembered for `status`.
 pub const MAX_DONE: u64 = 64
+/// Most agent change sets that can be undone.
+pub const MAX_UNDO: u64 = 20
+/// Most bytes of old and new contents the undo list holds.
+pub const MAX_UNDO_BYTES: u64 = 2 * MAX_RECORDED
 
 /// One change as the owner sees it. Every string is safe to show as plain text.
 pub struct ChangeView {
@@ -23,11 +27,6 @@ pub struct ApprovalView {
     pub command: str
     pub args: str
     pub changes: Vec<ChangeView>
-}
-
-/// Asks the owner, outside the web page. Nothing in the protocol reaches it.
-pub service Approver {
-    fn ask(request: ApprovalView) -> bool;
 }
 
 @derive(std.Eq, Copy)
@@ -55,8 +54,19 @@ priv struct Approval {
     args: str
     changes: Vec<Change>
     moves: Vec<Moved>
+    reads: Vec<Seen>
     value: str
     created: u64
+}
+
+/// What kind of change set is being applied.
+priv enum Keep {
+    /// An agent's: undo can take it back.
+    Agent
+    /// The page's own: protected against a crash, then forgotten.
+    Page
+    /// Takes back the named entry.
+    Undo { name: str }
 }
 
 priv struct Finished {
@@ -68,40 +78,189 @@ priv struct Finished {
 /// The core's state for one app.
 pub struct Server {
     priv log: str
+    /// The app's state folder, outside its folders. History lives in `history/` under it.
+    priv state: str
     priv pending: Vec<Approval>
     priv done: Vec<Finished>
-    priv undo: Vec<Change>
+    priv undo_limit: u64 = MAX_UNDO_BYTES
     priv next: u64 = 1
 }
 
-/// `log` is the audit log file, outside the app's folders.
-pub fn Server.new(log: str) -> Server {
-    Server { log: log.clone(), pending: [], done: [], undo: [] }
+/// `log` is the audit log file and `state` a folder for the history, both outside the app's
+/// folders. Call [[vessel.Server.recover]] before anything else.
+pub fn Server.new(log: str, state: str) -> Server {
+    Server { log: log.clone(), state: state.clone(), pending: [], done: [] }
+}
+
+/// Lowers how many bytes of history the undo list may hold.
+pub fn Server.limit_undo(mut server: Server, bytes: u64) {
+    server.undo_limit = bytes
+}
+
+/// What [[vessel.Server.recover]] found.
+pub struct Recovery {
+    /// Unfinished change sets that were rolled back.
+    pub rolled_back: u64 = 0
+    /// Paths, from the app's folder, that someone else edited since. They were not touched.
+    pub left_alone: Vec<str>
+    /// History files that could not be read or name paths outside the app. Nothing was written
+    /// for them.
+    pub damaged: Vec<str>
+    /// Paths the disk would not let be put back. Call again.
+    pub failed: Vec<str>
+}
+
+/// Resolves the app's folders without running anything.
+priv fn open_app() needs { Session } {
+    Session.begin(.Closed)
+    let _ = Session.end()
+}
+
+/// Whether a history file can be used now.
+priv enum Loaded {
+    Ready { history: History }
+    /// Unreadable as history, or names something no command could have changed.
+    Damaged
+    /// The disk didn't answer. It may later.
+    Unavailable
+}
+
+/// Reads a history file and puts every path it names through the scope check.
+priv fn load(path: str) -> Loaded needs { std.sys.Fs, Session } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+        std.Malformed { .. } => return .Damaged,
+    }
+    let .Some(history) = decode(text) else { return .Damaged }
+    for r in history.records {
+        try {
+            if Session.locate(r.path)? != r.path || Session.relative(r.path) == r.path { return .Damaged }
+        } catch {
+            // `Denied` is the scope check saying no.
+            std.sys.IoError { kind, .. } => return if kind is .Denied { .Damaged } else { .Unavailable },
+        }
+    }
+    .Ready(move history)
+}
+
+/// Run at start-up: rolls back every change set that was cut off.
+pub fn Server.recover(mut server: Server)
+    -> Recovery needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    open_app()
+    // Without the app's folders every path would look out of scope.
+    if (try Session.locate(".")).is_err() {
+        fail ApplyError { code: .OutsideScope, message: "the app folder is missing" }
+    }
+    let folder = history_folder(server.state)?
+    let found: Recovery = Recovery { left_alone: [], damaged: [], failed: [] }
+    // Half-written history files. Their change sets never began.
+    for name in names_ending(folder, "")? {
+        if name.contains(".blood-tmp-") { discard("$folder/$name") }
+    }
+    let unfinished = names_ending(folder, ".pending")?
+    for i in 0..unfinished.len() {
+        let name = unfinished[unfinished.len() - 1 - i].clone()
+        let path = "$folder/$name"
+        let h: History = match load(path) {
+            .Ready(history) => history,
+            .Unavailable => {
+                found.failed.push(name)
+                continue
+            }
+            .Damaged => {
+                try {
+                    std.sys.Fs.rename(path, "$folder/${renamed(name, ".damaged")}")?
+                    found.damaged.push(name)
+                } catch {
+                    std.sys.IoError { .. } => found.failed.push(name),
+                }
+                continue
+            }
+        }
+        // An undo is complete once the entry it takes back is gone.
+        if !h.undoes.is_empty() {
+            let gone: bool = try { !std.sys.Fs.exists("$folder/${h.undoes}")? } catch { std.sys.IoError { .. } => false }
+            if gone {
+                discard(path)
+                continue
+            }
+        }
+        let rolled = roll_back(h.records.view_of())
+        let _ = logged(server.log, actor("owner", h.command), "recovered", [], [])
+        if !rolled.failed.is_empty() {
+            for p in rolled.failed { found.failed.push(Session.relative(p)) }
+            continue
+        }
+        found.rolled_back += 1
+        if rolled.left.is_empty() {
+            discard(path)
+        } else {
+            for p in rolled.left { found.left_alone.push(Session.relative(p)) }
+            let _ = try std.sys.Fs.rename(path, "$folder/${renamed(name, ".conflict")}")
+        }
+    }
+    if names_ending(folder, ".pending")?.is_empty() { prune(folder, server.undo_limit)? }
+    found
+}
+
+/// The history folder, when no change set in it is waiting for recovery.
+priv fn settled(server: Server) -> str needs { std.sys.Fs, Session } fails { ApplyError } {
+    let folder = history_folder(server.state)?
+    if !names_ending(folder, ".pending")?.is_empty() {
+        fail ApplyError { code: .Failed, message: "an unfinished change needs recovery first" }
+    }
+    folder
+}
+
+/// Deletes the undo history.
+pub fn Server.clear_history(mut server: Server)
+    needs { std.sys.Fs, Session } fails { ApplyError } {
+    open_app()
+    let folder = settled(server)?
+    for ending in [".done", ".conflict", ".damaged"] {
+        for name in names_ending(folder, ending)? {
+            try {
+                std.sys.Fs.remove("$folder/$name")?
+            } catch {
+                std.sys.IoError { .. } => fail ApplyError { code: .Failed, message: "the history could not be deleted" },
+            }
+        }
+    }
 }
 
 /// What to send to the page or the agent, in order.
 pub struct Response {
     pub messages: Vec<str>
-    /// Set when the call now waits for [[vessel.Server.review]].
+    /// Set when the call now waits for [[vessel.Server.answer]].
     pub approval: Option<str> = .None
 }
 
 priv fn reply(move text: str) -> Response { Response { messages: [move text] } }
 
-priv fn logged(log: str, caller: str, command: str, decision: str, changes: [Change], moves: [Moved])
+/// Who did what, as the log names it.
+priv struct Actor {
+    caller: str
+    command: str
+}
+
+priv fn actor(caller: str, command: str) -> Actor { Actor { caller: caller.clone(), command: command.clone() } }
+
+priv fn logged(log: str, by: Actor, decision: str, changes: [Change], moves: [Moved])
     -> bool needs { std.sys.Fs, std.sys.Clock, Session } {
     try {
-        append(log, audit_line(caller, command, decision, changes, moves))?
+        append(log, audit_line(by.caller, by.command, decision, changes, moves))?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
 }
 
-priv fn refused(log: str, caller: str, command: str, id: str, code: ErrorCode, message: str)
+priv fn refused(log: str, by: Actor, id: str, code: ErrorCode, message: str)
     -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
     // A refusal stands whether or not it could be written down.
-    let _ = logged(log, caller, command, code.text(), [], [])
+    let _ = logged(log, by, code.text(), [], [])
     reply(failure_text(id, code, message))
 }
 
@@ -110,6 +269,7 @@ priv struct Ran {
     error: Option<FileError>
     changes: Vec<Change>
     moves: Vec<Moved>
+    reads: Vec<Seen>
 }
 
 /// Runs a command on the overlay. A violation wins over whatever the command answered.
@@ -131,13 +291,14 @@ priv fn execute(command: str, args: str, mode: Mode) -> Ran needs { App, Session
     }
     let changes = std.mem.replace(mut rec.changes, [])
     let moves = std.mem.replace(mut rec.moves, [])
+    let reads = std.mem.replace(mut rec.reads, [])
     if error.is_some() {
-        return Ran { value: "", error: move error, changes: [], moves: [] }
+        return Ran { value: "", error: move error, changes: [], moves: [], reads: [] }
     }
     if !is_json(value) {
-        return Ran { value: "", error: .Some(FileError { message: "the command returned invalid JSON" }), changes: [], moves: [] }
+        return Ran { value: "", error: .Some(FileError { message: "the command returned invalid JSON" }), changes: [], moves: [], reads: [] }
     }
-    Ran { value: move value, error: .None, changes: move changes, moves: move moves }
+    Ran { value: move value, error: .None, changes: move changes, moves: move moves, reads: move reads }
 }
 
 priv fn wired() -> bool needs { App, Session } {
@@ -146,20 +307,70 @@ priv fn wired() -> bool needs { App, Session } {
     Session.end().wired
 }
 
-/// Writes the intent, applies, writes the outcome, and remembers the changes for undo.
-priv fn commit(mut server: Server, caller: str, command: str, move changes: Vec<Change>, moves: [Moved])
+/// Puts back what a failed change set had done, and says so.
+priv fn undone_failure(path: str, records: [Record], cause: ApplyError) -> ApplyError needs { std.sys.Fs, Session } {
+    let rolled = roll_back(records)
+    if rolled.failed.is_empty() { discard(path) }
+    let lost: Vec<str> = []
+    for p in rolled.failed { lost.push(Session.relative(p)) }
+    // After a clash, what was left alone is the other program's work.
+    if !(cause.code is .Stale) {
+        for p in rolled.left { lost.push(Session.relative(p)) }
+    }
+    if lost.is_empty() { return ApplyError { code: cause.code, message: "${cause.message}; nothing was changed" } }
+    ApplyError { code: cause.code, message: "${cause.message}; these could not be restored: ${std.text.join(lost, ", ")}" }
+}
+
+/// Writes the history file, takes the steps, and only then marks the change set finished.
+priv fn replace(server: Server, folder: str, command: str, changes: [Change], keep: Keep)
     needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
-    if !logged(server.log, caller, command, "applying", changes.view_of(), moves) {
+    let name = next_name(folder)?
+    let path = "$folder/$name"
+    let records = records_of(changes)
+    let undoes: str = match keep { .Undo(n) => n.clone(), _ => "" }
+    let history = History { agent: keep is .Agent, command: command.clone(), undoes, records: records_of(changes) }
+    try {
+        std.sys.Fs.write_durable(path, std.bytes.of_str(encode(history)).view_of(), .Stable)?
+    } catch {
+        std.sys.IoError { .. } => {
+            discard(path)
+            fail ApplyError { code: .Failed, message: "the history can't be written, so nothing was changed" }
+        }
+    }
+    try {
+        drive(steps_of(changes))?
+        // The one step that makes the change count.
+        match keep {
+            .Agent => std.sys.Fs.rename(path, "$folder/${renamed(name, ".done")}")?,
+            .Page => std.sys.Fs.remove(path)?,
+            .Undo(n) => std.sys.Fs.remove("$folder/$n")?,
+        }
+    } catch {
+        std.sys.IoError { .. } => fail undone_failure(path, records.view_of(), ApplyError { code: .Failed, message: "writing failed" }),
+        ApplyError { code, message } => fail undone_failure(path, records.view_of(), ApplyError { code, message }),
+    }
+    if keep is .Undo(_) { discard(path) }
+}
+
+/// Writes the intent, applies and writes the outcome.
+priv fn commit(mut server: Server, caller: str, command: str, move changes: Vec<Change>, moves: [Moved],
+    reads: [Seen], keep: Keep) needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
+    open_app()
+    let folder = settled(server)?
+    if !logged(server.log, actor(caller, command), "applying", changes.view_of(), moves) {
         fail ApplyError { code: .Failed, message: "the audit log can't be written, so nothing was changed" }
     }
-    if changes.is_empty() { return }
-    let outcome = try apply(changes.view_of())
+    let outcome = try {
+        precheck(changes.view_of(), reads)?
+        if !changes.is_empty() { replace(server, folder, command, changes.view_of(), keep)? }
+    }
     if outcome is .Err(e) {
-        let _ = logged(server.log, caller, command, e.code.text(), changes.view_of(), moves)
+        let _ = logged(server.log, actor(caller, command), e.code.text(), changes.view_of(), moves)
         fail ApplyError { code: e.code, message: e.message.clone() }
     }
-    let _ = logged(server.log, caller, command, "applied", changes.view_of(), moves)
-    server.undo = move changes
+    let _ = logged(server.log, actor(caller, command), "applied", changes.view_of(), moves)
+    // The change stands even if old history can't be tidied away.
+    let _ = try prune(folder, server.undo_limit)
 }
 
 priv fn changed_event(changes: [Change]) -> str needs { Session } {
@@ -205,16 +416,17 @@ priv fn pending_bytes(pending: [Approval]) -> u64 {
 /// Answers one message. `caller` comes from the transport.
 pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     -> Response needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    open_app()
     let who: str = caller.text()
     let parsed: Result<Request, Reject> = try parse_request(bytes)
     let request: Request = match parsed {
         .Ok(r) => r.clone(),
-        .Err(e) => return refused(server.log, who, "", e.id, e.code, e.message),
+        .Err(e) => return refused(server.log, actor(who, ""), e.id, e.code, e.message),
     }
     let id = request.id.clone()
     let name = request.cmd.clone()
     if !wired() {
-        return refused(server.log, who, name, id, .Denied, "the app's commands are not running on the sandbox")
+        return refused(server.log, actor(who, name), id, .Denied, "the app's commands are not running on the sandbox")
     }
     let found: u64 = 0
     let declared: Risk = .Write
@@ -227,24 +439,24 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
         services = spec.services.clone()
         schema = spec.args_schema.clone()
     }
-    if found == 0 { return refused(server.log, who, name, id, .UnknownCommand, "no such command") }
-    if found > 1 { return refused(server.log, who, name, id, .Denied, "the command is registered twice") }
+    if found == 0 { return refused(server.log, actor(who, name), id, .UnknownCommand, "no such command") }
+    if found > 1 { return refused(server.log, actor(who, name), id, .Denied, "the command is registered twice") }
     let decision = decide(caller, services.view_of(), declared)
-    if decision == .Refuse { return refused(server.log, who, name, id, .Denied, "not allowed") }
+    if decision == .Refuse { return refused(server.log, actor(who, name), id, .Denied, "not allowed") }
     let bad: str = ""
     try {
         let _ = read_args(request.args, schema)?
     } catch {
         Mismatch { message } => bad = message.clone(),
     }
-    if !bad.is_empty() { return refused(server.log, who, name, id, .BadArgs, bad) }
+    if !bad.is_empty() { return refused(server.log, actor(who, name), id, .BadArgs, bad) }
 
     let mode: Mode = if decision == .ReadOnly { .ReadOnly } else { .Rehearse }
     let ran: Ran = execute(name, request.args, mode)
-    if ran.error is .Some(e) { return refused(server.log, who, name, id, e.code, e.message) }
+    if ran.error is .Some(e) { return refused(server.log, actor(who, name), id, e.code, e.message) }
 
     if decision == .ReadOnly {
-        if !logged(server.log, who, name, "ran", [], []) {
+        if !logged(server.log, actor(who, name), "ran", [], []) {
             return reply(failure_text(id, .Failed, "the audit log can't be written"))
         }
         return reply(success_text(id, ran.value))
@@ -254,7 +466,8 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     if decision == .Run || nothing {
         let changes = std.mem.replace(mut ran.changes, [])
         try {
-            commit(mut server, who, name, move changes, ran.moves.view_of())?
+            // Only the page writes without asking.
+            commit(mut server, who, name, move changes, ran.moves.view_of(), ran.reads.view_of(), .Page)?
         } catch {
             ApplyError { code, message } => return reply(failure_text(id, code, message)),
         }
@@ -267,9 +480,9 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     let extra: u64 = 0
     for c in ran.changes { extra += bytes_of(c.before) + bytes_of(c.after) }
     if server.pending.len() >= MAX_PENDING || held + extra > 2 * MAX_RECORDED {
-        return refused(server.log, who, name, id, .Failed, "too many calls are waiting for approval")
+        return refused(server.log, actor(who, name), id, .Failed, "too many calls are waiting for approval")
     }
-    if !logged(server.log, who, name, "waiting", ran.changes.view_of(), ran.moves.view_of()) {
+    if !logged(server.log, actor(who, name), "waiting", ran.changes.view_of(), ran.moves.view_of()) {
         return reply(failure_text(id, .Failed, "the audit log can't be written"))
     }
     let approval = "a${server.next}"
@@ -288,6 +501,7 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
         args: request.args.clone(),
         changes: std.mem.replace(mut ran.changes, []),
         moves: std.mem.replace(mut ran.moves, []),
+        reads: std.mem.replace(mut ran.reads, []),
         value: std.mem.replace(mut ran.value, ""),
         created: std.sys.Clock.now(),
     })
@@ -304,7 +518,7 @@ priv fn shown(e: Entry) -> str {
         .Dir => "<folder>",
         .File(bytes) => {
             try {
-                visible(std.text.from_utf8(bytes.clone())?)
+                visible(std.text.from_utf8(bytes)?)
             } catch {
                 std.Malformed { .. } => "<binary, ${bytes.len()} bytes, ${hash_bytes(bytes.view_of())}>",
             }
@@ -341,7 +555,7 @@ priv fn close_approval(mut server: Server, move a: Approval, state: State, code:
     -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
     let who = a.caller.text()
     let decision: str = if state is .Expired { "expired" } else if state is .Denied { "denied" } else { code.text() }
-    let _ = logged(server.log, who, a.command, decision, a.changes.view_of(), a.moves.view_of())
+    let _ = logged(server.log, actor(who, a.command), decision, a.changes.view_of(), a.moves.view_of())
     remember(mut server, a.id, who, Status { state, value: "", message: message.clone() })
     match a.caller {
         .Ui => reply(failure_text(a.request, code, message)),
@@ -372,15 +586,21 @@ pub fn Server.expire(mut server: Server) -> Response needs { std.sys.Fs, std.sys
     out
 }
 
-/// Asks the owner about a waiting call and applies it if they agree. An approval is taken out of
-/// the queue before anything else, so it works once.
-pub fn Server.review(mut server: Server, id: str)
-    -> Response needs { std.sys.Fs, std.sys.Clock, Session, Approver } {
-    let .Some(a) = take_pending(mut server, id) else { return Response { messages: [] } }
-    if is_expired(a.created) {
-        return close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
+/// What to show the owner for a waiting id, or nothing once it is answered or expired. The
+/// approval stays in the queue. For the native window: no protocol message reaches this or
+/// [[vessel.Server.answer]].
+pub fn Server.approval(server: Server, id: str) -> Option<ApprovalView> needs { std.sys.Clock, Session } {
+    for a in server.pending {
+        if a.id == id && !is_expired(a.created) { return .Some(view_of_approval(a)) }
     }
-    let yes: bool = Approver.ask(view_of_approval(a))
+    .None
+}
+
+/// The owner's answer. The approval leaves the queue before anything else, so it works once. An
+/// unknown id does nothing.
+pub fn Server.answer(mut server: Server, id: str, yes: bool)
+    -> Response needs { std.sys.Fs, std.sys.Clock, Session } {
+    let .Some(a) = take_pending(mut server, id) else { return Response { messages: [] } }
     if is_expired(a.created) {
         return close_approval(mut server, move a, .Expired, .Denied, "the approval expired")
     }
@@ -396,7 +616,8 @@ pub fn Server.review(mut server: Server, id: str)
     let event = changed_event(changes.view_of())
     let touched: bool = !changes.is_empty()
     try {
-        commit(mut server, who, a.command, move changes, moves.view_of())?
+        let keep: Keep = if a.caller is .Ui { .Page } else { .Agent }
+        commit(mut server, who, a.command, move changes, moves.view_of(), a.reads.view_of(), keep)?
     } catch {
         ApplyError { code, message } => {
             let state: State = if code is .Stale { .Stale } else { .Failed }
@@ -427,24 +648,35 @@ pub fn Server.status(server: Server, caller: Caller, id: str) -> Option<Status> 
     .None
 }
 
-/// Takes back the last applied changes, unless the files changed since. For the host; there is no
-/// protocol message for it.
+/// Takes back the newest agent change set that is still in the history, unless one of its files
+/// changed since. A refused undo keeps the entry. There is no protocol message for it.
 pub fn Server.undo(mut server: Server)
     -> Response needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
-    if server.undo.is_empty() {
-        fail ApplyError { code: .Failed, message: "there is nothing to undo" }
-    }
-    let back = inverse(server.undo.view_of())
-    let kept = std.mem.replace(mut server.undo, [])
-    try {
-        commit(mut server, "owner", "vessel.undo", inverse(kept.view_of()), [])?
-    } catch {
-        ApplyError { code, message } => {
-            server.undo = move kept
-            fail ApplyError { code, message }
+    open_app()
+    let folder = settled(server)?
+    prune(folder, server.undo_limit)?
+    let done = names_ending(folder, ".done")?
+    if done.is_empty() { fail ApplyError { code: .Failed, message: "there is nothing to undo" } }
+    let name = done[done.len() - 1].clone()
+    let h: History = match load("$folder/$name") {
+        .Ready(history) => history,
+        .Unavailable => fail ApplyError { code: .Failed, message: "the history can't be read, so nothing was changed" },
+        .Damaged => {
+            let _ = try std.sys.Fs.rename("$folder/$name", "$folder/${name.replace(".done", ".damaged")}")
+            fail ApplyError { code: .Failed, message: "that history entry is damaged, so nothing was changed" }
         }
     }
-    server.undo = []
+    let back: Vec<Change> = []
+    for r in h.records {
+        let now: Entry = try {
+            read_entry(r.path)?
+        } catch {
+            std.sys.IoError { .. } => fail ApplyError { code: .Stale, message: "a file changed since" },
+        }
+        if mark_of(now) != r.new { fail ApplyError { code: .Stale, message: "a file changed since" } }
+        back.push(Change { path: r.path.clone(), before: move now, after: r.old.clone() })
+    }
     let event = changed_event(back.view_of())
+    commit(mut server, "owner", "vessel.undo", move back, [], [], .Undo(name))?
     reply(move event)
 }

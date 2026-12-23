@@ -1,0 +1,5 @@
+// expect: `std.sys.Fs` is not a Vessel service: use vessel.ReadFiles
+namespace notes
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { std.sys.Fs } { true }

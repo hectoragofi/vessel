@@ -1,0 +1,5 @@
+// expect: only a plain function, without type parameters
+namespace notes
+
+@derive(vessel.Command)
+pub struct S { a: u64 }

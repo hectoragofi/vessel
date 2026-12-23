@@ -51,11 +51,10 @@ priv fn clip(s: str) -> str {
     s[0..s.floor_char_boundary(200)].clone()
 }
 
-/// Appends to the log. Call with the sandbox in `Host` mode. A log inside the app's folders, where
-/// commands could rewrite it, is refused.
+/// Appends to the log. A log inside the app's folders, where commands could rewrite it, is refused.
 priv fn append(log: str, line: str) needs { std.sys.Fs, Session } fails { std.sys.IoError } {
     let real: str = std.sys.Fs.resolve(log)?
-    if (try Session.locate(real)).is_ok() {
+    if Session.reaches(real) {
         fail std.sys.io(std.sys.IoKind.Denied, "the audit log is inside the app's folder")
     }
     let fd = std.sys.Fs.open(real, std.sys.OpenHow.Append)?

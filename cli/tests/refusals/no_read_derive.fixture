@@ -1,0 +1,5 @@
+// expect: vessel.Read is not bound
+namespace notes
+
+@derive(vessel.Read)
+pub fn f() -> bool { true }

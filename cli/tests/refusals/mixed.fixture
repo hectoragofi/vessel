@@ -1,0 +1,5 @@
+// expect: `std.sys.Clock` is not a Vessel service
+namespace notes
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { vessel.ReadFiles, std.sys.Clock } { true }

@@ -64,12 +64,12 @@ priv const GOOD: str = r#"{"on":true,"ratio":1.5,"n":3,"big":7,"maybe":null,"ite
 
 /// [[GOOD]] with one piece of text replaced.
 priv fn kinds_with(from: str, to: str) -> str {
-    said(kinds_call(GOOD.replace(from, to)))
+    said(kinds.call(GOOD.replace(from, to)))
 }
 
 test "decoding accepts exactly the arguments" {
-    assert said(kinds_call(GOOD)) == "ok 7"
-    assert said(ping_call("{}")) == "ok null"
+    assert said(kinds.call(GOOD)) == "ok 7"
+    assert said(ping.call("{}")) == "ok null"
 }
 
 test "decoding refuses every other shape" {
@@ -94,42 +94,42 @@ test "decoding refuses every other shape" {
     assert kinds_with("{\"Tagged\":{\"tag\":\"a\"}}", "\"Nope\"") == "bad_args args.kind: matches no variant"
     assert kinds_with("{\"Tagged\":{\"tag\":\"a\"}}", "\"Tagged\"") == "bad_args args.kind: matches no variant"
     assert kinds_with("\"tag\":\"a\"", "\"tag\":\"a\",\"x\":1") == "bad_args args.kind: matches no variant"
-    assert said(kinds_call("[]")) == "bad_args args: expected object"
-    assert said(kinds_call("{")) == "bad_args arguments are not JSON"
-    assert said(kinds_call("")) == "bad_args arguments are not JSON"
-    assert said(kinds_call("{} {}")) == "bad_args arguments are not JSON"
-    assert said(ping_call("{\"a\":1}")) == "bad_args args: unknown field a"
+    assert said(kinds.call("[]")) == "bad_args args: expected object"
+    assert said(kinds.call("{")) == "bad_args arguments are not JSON"
+    assert said(kinds.call("")) == "bad_args arguments are not JSON"
+    assert said(kinds.call("{} {}")) == "bad_args arguments are not JSON"
+    assert said(ping.call("{\"a\":1}")) == "bad_args args: unknown field a"
 }
 
 test "results are encoded and checked" {
     let note: str = r#"{"title":"t","ratio":0.5,"maybe":"m","items":[{"pinned":false,"rank":1}],"kind":"Rich"}"#
-    assert said(echo_call("{\"note\":$note}")) == "ok $note"
-    assert said(too_big_call("{}")) == "failed result: integer 9007199254740993 out of range"
+    assert said(echo.call("{\"note\":$note}")) == "ok $note"
+    assert said(too_big.call("{}")) == "failed result: integer 9007199254740993 out of range"
 }
 
 test "risk comes from needs, and danger raises it" {
-    assert ping_spec().risk is .Read
-    assert load_spec().risk is .Read
-    assert drop_it_spec().risk is .Write
-    assert wipe_spec().risk is .Danger
-    assert wipe_file_spec().risk is .Danger
+    assert ping.spec().risk is .Read
+    assert load.spec().risk is .Read
+    assert drop_it.spec().risk is .Write
+    assert wipe.spec().risk is .Danger
+    assert wipe_file.spec().risk is .Danger
 }
 
 test "a spec names itself, its services and its types" {
-    let s: vessel.Spec = load_spec()
+    let s: vessel.Spec = load.spec()
     assert s.name == "vessel.command_tests.load"
     assert s.services.len() == 1 && s.services[0] == "vessel.ReadFiles"
     assert s.ts_args == "{ path: string }"
     assert s.ts_value == "number"
     assert s.args_schema == r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
-    assert ping_spec().ts_args == "Record<string, never>"
-    assert ping_spec().ts_value == "null"
-    assert echo_spec().ts_args == "{ note: { title: string; ratio: number; maybe: string | null; items: ({ pinned: boolean; rank: number })[]; kind: \"Plain\" | \"Rich\" | { Tagged: { tag: string } } } }"
+    assert ping.spec().ts_args == "Record<string, never>"
+    assert ping.spec().ts_value == "null"
+    assert echo.spec().ts_args == "{ note: { title: string; ratio: number; maybe: string | null; items: ({ pinned: boolean; rank: number })[]; kind: \"Plain\" | \"Rich\" | { Tagged: { tag: string } } } }"
 }
 
 test "declared failures become replies" {
-    assert said(fails_three_call(r#"{"which":0}"#)) == "failed clash"
-    assert said(fails_three_call(r#"{"which":1}"#)) == "stale old"
-    assert said(fails_three_call(r#"{"which":2}"#)) == "failed vessel.command_tests.Bare at=7 why=because"
-    assert said(fails_three_call(r#"{"which":3}"#)) == "ok true"
+    assert said(fails_three.call(r#"{"which":0}"#)) == "failed clash"
+    assert said(fails_three.call(r#"{"which":1}"#)) == "stale old"
+    assert said(fails_three.call(r#"{"which":2}"#)) == "failed vessel.command_tests.Bare at=7 why=because"
+    assert said(fails_three.call(r#"{"which":3}"#)) == "ok true"
 }

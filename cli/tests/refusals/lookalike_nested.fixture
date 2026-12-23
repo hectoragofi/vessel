@@ -1,0 +1,7 @@
+// expect: duplicate_definition
+namespace notes
+
+pub service vessel.ReadFiles { fn read(path: str) -> str; }
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { notes.vessel.ReadFiles } { true }

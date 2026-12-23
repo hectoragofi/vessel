@@ -1,0 +1,7 @@
+// expect: `notes.Disk` is not a Vessel service
+namespace notes
+
+pub service Disk { fn read(path: str) -> str; }
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { notes.Disk } { true }

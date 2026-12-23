@@ -1,0 +1,93 @@
+namespace vessel
+
+// Undo and history across restarts. A new `Server` over the same folders is a restart.
+
+priv fn change_as_agent(cmd: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    if send(mut server, bot(), cmd, "{}").approval is .Some(id) { let _ = server.answer(id, true) }
+}
+
+priv fn undo_after_restart() -> str needs { std.sys.Fs, std.sys.Clock, Session } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    try {
+        let _ = server.undo()?
+        "ok"
+    } catch {
+        ApplyError { code, .. } => code.text(),
+    }
+}
+
+test "undo survives a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                change_as_agent("shuffle")
+                change_as_agent("noop")
+                assert tree() != start()
+                assert undo_after_restart() == "ok"
+                assert tree() == start()
+                assert undo_after_restart() == "failed"
+            }
+        }
+    }
+}
+
+test "history older than 30 days is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                change_as_agent("shuffle")
+                std.sys.Clock.Test.advance(std.time.seconds(29 * 86400))
+                assert undo_after_restart() == "ok"
+                change_as_agent("shuffle")
+                std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+                assert undo_after_restart() == "failed"
+                assert history().is_empty()
+                assert tree() != start()
+            }
+        }
+    }
+}
+
+test "the owner can clear the history, and page saves leave none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                assert first(send(mut server, .Ui, "shuffle", "{}")).contains("\"ok\":true")
+                assert history().is_empty()
+                if send(mut server, bot(), "save", r#"{"path":"a.txt","body":"z"}"#).approval is .Some(id) {
+                    let _ = server.answer(id, true)
+                }
+                assert history().len() == 1
+                server.clear_history()?
+                assert history().is_empty()
+                assert undo_after_restart() == "failed"
+                assert disk("/app/a.txt") == "z"
+            }
+        }
+    }
+}
+
+test "a state folder inside the app's folder is refused" {
+    let folders: Vec<str> = ["/app", "/app/state", "/app/sub"]
+    for state in folders {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                provide { TestApp } {
+                    let server = Server.new("/data/audit.log", state)
+                    let r = send(mut server, .Ui, "save", r#"{"path":"a.txt","body":"z"}"#)
+                    assert first(r).contains("\"code\":\"outside_scope\"")
+                    assert tree() == start()
+                    assert (try server.recover()).is_err()
+                    assert (try server.clear_history()).is_err()
+                    assert tree() == start()
+                }
+            }
+        }
+    }
+}

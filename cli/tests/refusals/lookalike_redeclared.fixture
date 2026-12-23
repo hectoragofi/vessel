@@ -1,0 +1,4 @@
+// expect: duplicate_definition
+namespace vessel
+
+pub service ReadFiles { fn read(path: str) -> str; }

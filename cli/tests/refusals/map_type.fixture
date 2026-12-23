@@ -1,0 +1,5 @@
+// expect: type has no JSON shape
+namespace notes
+
+@derive(vessel.Command)
+pub fn f(x: Map<str, u64>) -> bool { true }

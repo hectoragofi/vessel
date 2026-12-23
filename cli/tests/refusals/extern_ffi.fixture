@@ -1,0 +1,9 @@
+// expect: does not declare capabilit
+namespace notes
+
+extern service Raw { fn abs(x: i32) -> i32 = "abs"; }
+
+@derive(vessel.Command)
+pub fn f() -> bool {
+    provide { notes.Raw } { notes.Raw.abs(-1) > 0 }
+}

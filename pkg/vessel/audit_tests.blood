@@ -5,7 +5,7 @@ test "the log names who, what, the decision and hashes, never contents or argume
         app_fixture()?
         provide { Files(["/app"], false) } {
             provide { TestApp } {
-                let server = Server.new("/data/audit.log")
+                let server = Server.new("/data/audit.log", "/data/state")
                 let _ = send(mut server, .Agent("b\nt"), "save", r#"{"path":"a.txt","body":"SECRET-ARG"}"#)
                 let _ = send(mut server, .Ui, "shuffle", "{}")
                 let _ = send(mut server, .Unknown, "read", r#"{"path":"SECRET-PATH"}"#)
@@ -37,7 +37,7 @@ test "nothing is applied if the log can't be written, or sits inside the app fol
         provide { Files(["/app"], false) } {
             provide { TestApp } {
                 for log in ["/app/audit.log", "audit.log", "/data"] {
-                    let server = Server.new(log)
+                    let server = Server.new(log, "/data/state")
                     assert first(send(mut server, .Ui, "shuffle", "{}")).contains("\"code\":\"failed\"")
                     assert refused_as(send(mut server, bot(), "shuffle", "{}"), "failed")
                     assert first(send(mut server, .Ui, "read", r#"{"path":"a.txt"}"#)).contains("\"code\":\"failed\"")

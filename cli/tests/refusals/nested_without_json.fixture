@@ -1,0 +1,7 @@
+// expect: std.Json
+namespace notes
+
+pub struct Plain { a: u64 }
+
+@derive(vessel.Command)
+pub fn f(t: Plain) -> bool { true }

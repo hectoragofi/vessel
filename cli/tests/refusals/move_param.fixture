@@ -1,0 +1,5 @@
+// expect: parameters are read, not
+namespace notes
+
+@derive(vessel.Command)
+pub fn f(move x: str) -> str { x }

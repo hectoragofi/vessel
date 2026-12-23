@@ -1,0 +1,345 @@
+namespace vessel
+
+// A crash is simulated by a disk that takes no more changes after the `ok`th. Then the core
+// restarts and recovers. The files must be fully old or fully new.
+
+priv fn before_of(kind: str) -> str {
+    if kind == "undo" { after_of("agent-shuffle") } else { start() }
+}
+
+priv fn after_of(kind: str) -> str {
+    if kind == "undo" {
+        start()
+    } else if kind.ends_with("shuffle") {
+        "/app/a.txt=SECRET-BODY /app/moved.txt=two /app/new/ /app/new/deep/ /app/new/deep/n.txt=n"
+    } else {
+        "/app/a.txt/ /app/a.txt/x=X /app/c.txt=three /app/sub=S"
+    }
+}
+
+priv fn prepare(kind: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    if kind != "undo" { return }
+    let server = Server.new("/data/audit.log", "/data/state")
+    if send(mut server, bot(), "shuffle", "{}").approval is .Some(id) { let _ = server.answer(id, true) }
+}
+
+priv fn change(kind: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    let cmd: str = if kind.ends_with("flip") { "flip" } else { "shuffle" }
+    if kind == "undo" {
+        let _ = try server.undo()
+    } else if kind.starts_with("page") {
+        let _ = send(mut server, .Ui, cmd, "{}")
+    } else if send(mut server, bot(), cmd, "{}").approval is .Some(id) {
+        let _ = server.answer(id, true)
+    }
+}
+
+priv fn restart() needs { std.sys.Fs, std.sys.Clock, Session } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    let _ = try server.recover()
+}
+
+/// Restarts, recovers twice and says whether the files are `old`, `new` or wrong.
+priv fn verdict(kind: str) -> str needs { std.sys.Fs, std.sys.Clock, Session } {
+    restart()
+    let once = tree()
+    let server = Server.new("/data/audit.log", "/data/state")
+    let again: bool = try {
+        let r = server.recover()?
+        r.rolled_back == 0 && r.failed.is_empty() && r.left_alone.is_empty() && r.damaged.is_empty()
+    } catch {
+        ApplyError { .. } => false,
+    }
+    if !again || tree() != once { return "recovering twice differs" }
+    if pending() != 0 { return "a history file is still pending" }
+    let was: str = if once == before_of(kind) { "old" } else if once == after_of(kind) { "new" } else { return "mixed: $once" }
+    // The undo list has to agree with the files.
+    let undid: bool = (try server.undo()).is_ok()
+    let listed: bool = if kind == "undo" { was == "old" } else { was == "new" && kind.starts_with("agent") }
+    if undid != listed { return "the undo list disagrees: $was" }
+    if undid && tree() != start() { return "undo left: ${tree()}" }
+    was
+}
+
+test "a crash after any disk operation leaves the files fully old or fully new" {
+    let kinds: Vec<str> = ["page-shuffle", "agent-shuffle", "page-flip", "agent-flip", "undo"]
+    for kind in kinds {
+        let olds: u64 = 0
+        let last: str = ""
+        for ok in 0..90 {
+            provide { std.sys.MemFs, std.sys.Clock.Test } {
+                app_fixture()?
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { prepare(kind) }
+                }
+                provide { Crash(ok, 1000000) } {
+                    provide { Files(["/app"], false) } {
+                        provide { TestApp } { change(kind) }
+                    }
+                }
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { last = verdict(kind) }
+                }
+            }
+            assert last == "old" || last == "new"
+            if last == "old" { olds += 1 }
+        }
+        // Both outcomes happened, and enough operations were allowed to finish.
+        assert olds > 0 && last == "new"
+    }
+}
+
+test "a crash during recovery is recovered from too" {
+    let kinds: Vec<str> = ["page-shuffle", "agent-flip", "undo"]
+    for kind in kinds {
+        for ok in 0..60 {
+            for again in 0..40 {
+                let last: str = ""
+                provide { std.sys.MemFs, std.sys.Clock.Test } {
+                    app_fixture()?
+                    provide { Files(["/app"], false) } {
+                        provide { TestApp } { prepare(kind) }
+                    }
+                    provide { Crash(ok, 1000000) } {
+                        provide { Files(["/app"], false) } {
+                            provide { TestApp } { change(kind) }
+                        }
+                    }
+                    provide { Crash(again, 1000000) } {
+                        provide { Files(["/app"], false) } { restart() }
+                    }
+                    provide { Files(["/app"], false) } { last = verdict(kind) }
+                }
+                assert last == "old" || last == "new"
+            }
+        }
+    }
+}
+
+/// Crashes a page `shuffle` after enough operations that `a.txt` is new and nothing is marked.
+priv fn crashed_midway(ok: u64) -> bool needs { std.sys.Fs } {
+    disk("/app/a.txt") == "SECRET-BODY" && pending() == 1
+}
+
+test "a file someone else edited is left alone and reported" {
+    let tried: u64 = 0
+    for ok in 0..60 {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Crash(ok, 1000000) } {
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { change("page-shuffle") }
+                }
+            }
+            if crashed_midway(ok) {
+                tried += 1
+                put_disk("/app/a.txt", "theirs")?
+                provide { Files(["/app"], false) } {
+                    let server = Server.new("/data/audit.log", "/data/state")
+                    let r = server.recover()?
+                    assert r.left_alone.len() == 1 && r.left_alone[0] == "a.txt"
+                    assert disk("/app/a.txt") == "theirs"
+                    put_disk("/app/a.txt", "one")?
+                    assert tree() == start()
+                    assert pending() == 0
+                }
+            }
+        }
+    }
+    assert tried > 0
+}
+
+test "nothing else is written until an unfinished change is recovered" {
+    let tried: u64 = 0
+    for ok in 0..60 {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Crash(ok, 1000000) } {
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { change("page-shuffle") }
+                }
+            }
+            if crashed_midway(ok) {
+                tried += 1
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } {
+                        let server = Server.new("/data/audit.log", "/data/state")
+                        let half = tree()
+                        let r = send(mut server, .Ui, "save", r#"{"path":"c.txt","body":"z"}"#)
+                        assert first(r).contains("needs recovery")
+                        assert tree() == half
+                        assert (try server.clear_history()).is_err()
+                        let _ = server.recover()?
+                        assert first(send(mut server, .Ui, "save", r#"{"path":"c.txt","body":"z"}"#)).contains("\"ok\":true")
+                    }
+                }
+            }
+        }
+    }
+    assert tried > 0
+}
+
+priv fn forged(path: str) -> str {
+    let body: str = "{\"agent\":false,\"command\":\"x\",\"undoes\":\"\",\"changes\":[{\"path\":\"$path\",\"old\":\"file\",\"data\":\"cHduZWQ=\",\"new\":\"absent\"}]}"
+    "vessel-history 1 ${hash_bytes(std.bytes.of_str(body).view_of())}\n$body"
+}
+
+priv fn recover_from(text: str, target: str) -> str needs { std.sys.Fs, std.sys.Clock, Session } {
+    let written = try {
+        std.sys.Fs.make_dir_all("/data/state/history")?
+        put_disk("/data/state/history/00000000000000000001-0.pending", text)?
+    }
+    if written.is_err() { return "?" }
+    let server = Server.new("/data/audit.log", "/data/state")
+    try {
+        let r = server.recover()?
+        "${r.damaged.len()} ${disk(target)} ${tree() == start()}"
+    } catch {
+        ApplyError { message, .. } => message.clone(),
+    }
+}
+
+test "a damaged history file, or one that points outside, causes no write" {
+    let good = forged("/app/forged")
+    let cases: Vec<str> = [
+        "", "garbage", "vessel-history 1 ", good[0..good.len() - 3].clone(), good.replace("cHduZWQ=", "cHduZWQx"),
+        forged("/data/secret"), forged("/app/../data/secret"), forged("/app"), forged("/app/x.vessel-tmp"),
+        forged("secret"),
+    ]
+    for text in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                let got = recover_from(text, "/data/secret")
+                assert got == "1 <none> true"
+                assert pending() == 0
+            }
+        }
+    }
+    // The same file inside the app's folder is read and obeyed: the test is not vacuous. The
+    // state folder has to be one only the core writes to.
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            assert recover_from(forged("/app/forged"), "/app/forged") == "0 pwned false"
+        }
+    }
+}
+
+/// Writes `text` to `target` the first time a temporary file is opened (`on` is `temp`) or a
+/// file named like `target` is removed (`remove`): another program, between check and swap.
+priv layer Meddle(move on: str, move target: str, move text: str): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<Count>> = new_count()
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if on == "temp" && path.ends_with(".vessel-tmp") && once(count) { std.sys.Fs.write(target, std.bytes.of_str(text))? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if on == "remove" && once(count) { std.sys.Fs.write(target, std.bytes.of_str(text))? }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+priv fn once(count: std.sync.Shared<std.sync.Mutex<Count>>) -> bool {
+    std.sync.Shared.with_mutex<Count, bool>(count) { mut c =>
+        c.seen += 1
+        c.seen == 1
+    }
+}
+
+priv fn answered() -> State needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    let .Some(id) = send(mut server, bot(), "shuffle", "{}").approval else { return .Failed }
+    let _ = server.answer(id, true)
+    let .Some(s) = server.status(bot(), id) else { return .Failed }
+    s.state
+}
+
+test "a file that changes between the check and the swap stops everything with stale" {
+    // (when, which file, what the disk holds afterwards)
+    let cases: Vec<str> = [
+        "temp|/app/a.txt|/app/a.txt=theirs /app/c.txt=three /app/sub/ /app/sub/b.txt=two",
+        "temp|/app/new/deep/n.txt|/app/a.txt=one /app/c.txt=three /app/new/ /app/new/deep/ /app/new/deep/n.txt=theirs /app/sub/ /app/sub/b.txt=two",
+        "remove|/app/c.txt|/app/a.txt=one /app/c.txt=theirs /app/sub/ /app/sub/b.txt=two",
+    ]
+    for case in cases {
+        let parts = case.split("|")
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Meddle(parts[0].clone(), parts[1].clone(), "theirs") } {
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } {
+                        assert answered() == .Stale
+                        assert tree() == parts[2]
+                        assert history().is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "commands can neither see nor create the core's temporary names" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        put_disk("/app/.vtmp-1.vessel-tmp", "half")?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                assert refused_as(send(mut server, .Ui, "read", r#"{"path":".vtmp-1.vessel-tmp"}"#), "outside_scope")
+                assert refused_as(send(mut server, .Ui, "save", r#"{"path":"x.VESSEL-TMP","body":"z"}"#), "outside_scope")
+                let listed = send(mut server, .Ui, "chaos", r#"{"ops":""}"#)
+                assert first(listed).contains("a.txt") && !first(listed).contains("vessel-tmp")
+                assert disk("/app/x.VESSEL-TMP") == "<none>"
+            }
+        }
+    }
+}
+
+/// The history can't be read for a moment.
+priv layer Unreadable: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with(".pending") { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "recovery that can't look yet keeps the history file for later" {
+    let tried: u64 = 0
+    for ok in 0..60 {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Crash(ok, 1000000) } {
+                provide { Files(["/app"], false) } {
+                    provide { TestApp } { change("page-shuffle") }
+                }
+            }
+            if crashed_midway(ok) {
+                tried += 1
+                // The app's folder isn't there yet.
+                provide { Files(["/not-mounted"], false) } {
+                    let server = Server.new("/data/audit.log", "/data/state")
+                    assert (try server.recover()).is_err()
+                    assert pending() == 1
+                }
+                // The disk has a bad moment.
+                provide { Unreadable } {
+                    provide { Files(["/app"], false) } {
+                        let server = Server.new("/data/audit.log", "/data/state")
+                        let r = server.recover()?
+                        assert r.failed.len() == 1 && r.damaged.is_empty()
+                        assert pending() == 1
+                    }
+                }
+                provide { Files(["/app"], false) } {
+                    restart()
+                    assert tree() == start() && pending() == 0
+                }
+            }
+        }
+    }
+    assert tried > 0
+}

@@ -1,0 +1,5 @@
+// expect: ASCII identifier
+namespace notes
+
+@derive(vessel.Command)
+pub fn café() -> bool { true }

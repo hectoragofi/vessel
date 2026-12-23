@@ -1,44 +1,116 @@
 namespace vessel
 
-test "undo puts back what the last change did" {
+/// An agent's call, approved by the owner.
+priv fn agent(mut server: Server, cmd: str, args: str) needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let r = send(mut server, bot(), cmd, args)
+    if r.approval is .Some(id) {
+        let _ = server.answer(id, true)
+    }
+}
+
+priv fn undone(mut server: Server) -> str needs { std.sys.Fs, std.sys.Clock, Session } {
+    try {
+        let _ = server.undo()?
+        "ok"
+    } catch {
+        ApplyError { code, .. } => code.text(),
+    }
+}
+
+test "page saves never push an agent's change off the undo list" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         app_fixture()?
         provide { Files(["/app"], false) } {
             provide { TestApp } {
-                let server = Server.new("/data/audit.log")
-                assert (try server.undo()).is_err()
-                assert first(send(mut server, .Ui, "shuffle", "{}")).contains("\"ok\":true")
-                assert tree() != start()
+                let server = Server.new("/data/audit.log", "/data/state")
+                assert undone(mut server) == "failed"
+                agent(mut server, "shuffle", "{}")
+                let after = tree()
+                // Autosaves from the page, to another file.
+                for i in 0..30 {
+                    let _ = send(mut server, .Ui, "save", "{\"path\":\"draft\",\"body\":\"$i\"}")
+                }
                 let r = server.undo()?
-                assert tree() == start()
                 assert first(r).contains("vessel.changed")
-                assert (try server.undo()).is_err()
+                assert disk("/app/a.txt") == "one" && disk("/app/c.txt") == "three"
+                assert disk("/app/sub/b.txt") == "two" && disk("/app/draft") == "29"
+                assert after != tree()
+                assert undone(mut server) == "failed"
             }
         }
     }
 }
 
-test "undo is refused if the files changed since" {
+test "undo goes newest first and keeps the last 20 agent change sets" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         app_fixture()?
         provide { Files(["/app"], false) } {
             provide { TestApp } {
-                let server = Server.new("/data/audit.log")
-                let _ = send(mut server, .Ui, "shuffle", "{}")
+                let server = Server.new("/data/audit.log", "/data/state")
+                for i in 0..22 {
+                    agent(mut server, "save", "{\"path\":\"a.txt\",\"body\":\"v$i\"}")
+                }
+                assert disk("/app/a.txt") == "v21"
+                for i in 0..20 {
+                    assert undone(mut server) == "ok"
+                    assert disk("/app/a.txt") == "v${20 - i}"
+                }
+                assert undone(mut server) == "failed"
+                assert disk("/app/a.txt") == "v1"
+            }
+        }
+    }
+}
+
+test "undo is refused if the files changed since, and the entry is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                agent(mut server, "shuffle", "{}")
                 put_disk("/app/a.txt", "mine")?
                 let before = tree()
-                let stale: bool = try {
-                    server.undo()?
-                    false
-                } catch {
-                    ApplyError { code, .. } => code == .Stale,
-                }
-                assert stale
+                assert undone(mut server) == "stale"
+                assert undone(mut server) == "stale"
                 assert tree() == before
                 // Once the file is as it was, undo works.
                 put_disk("/app/a.txt", "SECRET-BODY")?
-                server.undo()?
+                assert undone(mut server) == "ok"
                 assert tree() == start()
+            }
+        }
+    }
+}
+
+/// The bytes the two newest history entries take.
+priv fn newest_two() -> u64 needs { std.sys.Fs } {
+    let names = history()
+    let total: u64 = 0
+    for i in 0..names.len() {
+        if i + 2 >= names.len() {
+            let st = try std.sys.Fs.stat("/data/state/history/${names[i]}")
+            if st is .Ok(s) { total += s.len }
+        }
+    }
+    total
+}
+
+test "the undo list is limited in bytes and drops the oldest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                agent(mut server, "save", r#"{"path":"a.txt","body":"11111"}"#)
+                agent(mut server, "save", r#"{"path":"a.txt","body":"22222"}"#)
+                agent(mut server, "save", r#"{"path":"a.txt","body":"33333"}"#)
+                server.limit_undo(newest_two() + 20)
+                agent(mut server, "save", r#"{"path":"a.txt","body":"44444"}"#)
+                assert history().len() == 2
+                assert undone(mut server) == "ok" && undone(mut server) == "ok"
+                assert disk("/app/a.txt") == "22222"
+                assert undone(mut server) == "failed"
             }
         }
     }

@@ -1,0 +1,8 @@
+/// The `vessel` command line tool.
+Package {
+    name: "vessel_cli"
+    src: "."
+    entry: "vessel_cli.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: []
+}

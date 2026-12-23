@@ -1,0 +1,8 @@
+// expect: recursive or too deep
+namespace notes
+
+@derive(std.Json)
+pub struct Tree { kids: Vec<Tree> }
+
+@derive(vessel.Command)
+pub fn f(t: Tree) -> bool { true }

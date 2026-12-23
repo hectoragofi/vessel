@@ -1,6 +1,6 @@
 namespace vessel
 
-/// What `@derive(vessel.Command)` knows about a command. `<name>_spec()` answers it.
+/// What `@derive(vessel.Command)` knows about a command. `<name>.spec()` answers it.
 pub struct Spec {
     /// Namespace, dot, function: `notes.save`.
     pub name: str
@@ -16,7 +16,7 @@ pub struct Spec {
     pub ts_value: str
 }
 
-/// What `<name>_call(json)` answers. The codes are the wire protocol's.
+/// What `<name>.call(json)` answers. The codes are the wire protocol's.
 @derive(std.Eq)
 pub enum Reply {
     Ok { json: str }

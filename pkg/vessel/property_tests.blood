@@ -15,13 +15,13 @@ priv fn random_ops(mut t: std.Tape) -> str {
 }
 
 /// An agent proposes `ops`; checks the disk at every step.
-priv fn trial(ops: str) -> bool needs { std.sys.Fs, std.sys.Clock, Session, App, Approver } {
-    let server = Server.new("/data/audit.log")
+priv fn trial(ops: str) -> bool needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
     let r = send(mut server, bot(), "chaos", "{\"ops\":\"$ops\"}")
     // Nothing is approved yet, so nothing may have moved.
     if tree() != start() { return false }
     let .Some(id) = r.approval else { return first(r).contains("\"ok\":true") }
-    let _ = server.review(id)
+    let _ = server.answer(id, true)
     let .Some(s) = server.status(bot(), id) else { return false }
     if s.state != .Applied { return false }
     // What was applied is what the command saw.
@@ -37,7 +37,7 @@ test "no unapproved command changes the disk, and apply then undo restores it" {
         provide { std.sys.MemFs, std.sys.Clock.Test } {
             app_fixture()?
             provide { Files(["/app"], false) } {
-                provide { TestApp, Says(true) } { ok = trial(ops) }
+                provide { TestApp } { ok = trial(ops) }
             }
         }
         ok
@@ -46,7 +46,7 @@ test "no unapproved command changes the disk, and apply then undo restores it" {
 
 /// Random approvals, refusals, waits and outside edits against one file.
 priv fn lifecycle(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, Session, App } {
-    let server = Server.new("/data/audit.log")
+    let server = Server.new("/data/audit.log", "/data/state")
     let ids: Vec<str> = []
     let bodies: Vec<str> = []
     let bases: Vec<str> = []
@@ -70,11 +70,7 @@ priv fn lifecycle(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, st
             if ids.is_empty() { continue }
             let i = t.pick(ids.len())
             let yes: bool = action == 1
-            if yes {
-                provide { Says(true) } { let _ = server.review(ids[i]) }
-            } else {
-                provide { Says(false) } { let _ = server.review(ids[i]) }
-            }
+            let _ = server.answer(ids[i], yes)
             if yes && !used[i] && ages[i] < 600 && bases[i] == content { content = bodies[i].clone() }
             used.items[i] = true
         } else if action == 3 {

@@ -1,0 +1,6 @@
+// expect: parameters are read, not
+namespace notes
+
+@derive(vessel.Command)
+pub fn f(mut x: u64) -> u64 { x += 1
+    x }

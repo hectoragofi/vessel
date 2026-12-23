@@ -24,8 +24,13 @@ Update this section only with results that were actually run.
 - 23 Dec 2026, JavaScript side built: `js/` passes 51 tests and `examples/notes/web/` passes 18, both rerun by
   the manager. The app has only run in a headless browser with an in-memory host, never in WebView2.
 
-- 23 Dec 2026, safety core, first version: 48 tests pass in `pkg/vessel/` and `locks/check.sh` proves both locks,
-  rerun by the manager. Tested on Windows only. `blood lint` still exits 1 on four derive warnings.
+- 23 Dec 2026, safety core: 70 tests pass, including a simulated crash after every disk operation, and
+  `locks/check.sh` proves both locks. Lint passes. Tested on Windows only, and never with a real killed process.
+- 23 Dec 2026, `@derive(vessel.Command)` and `vessel gen`: `cli/tests/run.sh` gives 58 ok and 0 failures against
+  that core, including an agent's save that waits for approval. All rerun by the manager.
+
+Open: a second copy of an app must not share the state folder (nothing locks it yet), and error messages show
+full disk paths to agents.
 
 ## Layout
 
@@ -75,8 +80,8 @@ pub fn save(path: str, body: str, base_hash: Option<str>) -> NoteInfo
     needs { vessel.ReadFiles, vessel.WriteFiles } fails { vessel.FileError } { ... }
 ```
 
-The derive generates `save_spec()` (name, risk, services, JSON schemas, TypeScript line) and `save_call(json)`
-(strict decoding, the call, the encoded reply). Proven in an experiment on 23 Dec 2026.
+The derive generates `save.spec()` (name, risk, services, JSON schemas, TypeScript line) and `save.call(json)`
+(strict decoding, the call, the encoded reply).
 
 **Commands never touch `std.*` services.** A function that declares `needs { std.sys.Fs }` can provide the real
 disk inside its own body and escape a read-only or in-memory layer. The manager reproduced this. Two

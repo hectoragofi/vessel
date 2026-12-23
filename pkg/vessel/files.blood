@@ -11,6 +11,7 @@ pub struct FileEntry {
     pub is_dir: bool
 }
 
+@derive(Copy)
 pub struct FileInfo {
     pub is_dir: bool
     pub size: u64

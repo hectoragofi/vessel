@@ -1,0 +1,7 @@
+// expect: a command's failures must be structs
+namespace notes
+
+pub enum Bad { A, B }
+
+@derive(vessel.Command)
+pub fn f() -> bool fails { Bad } { fail Bad.A }

@@ -3,7 +3,7 @@ namespace vessel
 // A model of the approval queue, walked exhaustively with `pkg/verify`. It checks the rules, not
 // the code: `property_tests.blood` drives the real server against the same rules.
 
-@derive(std.Eq, std.Hash)
+@derive(std.Eq, std.Hash, Copy)
 priv struct Queue {
     /// Still waiting to be answered.
     pending: bool = true
@@ -13,7 +13,7 @@ priv struct Queue {
     applied: u64 = 0
 }
 
-@derive(std.Show)
+@derive(std.Show, Copy)
 priv enum Act {
     Wait
     Yes
@@ -21,6 +21,7 @@ priv enum Act {
     Expire
 }
 
+@derive(Copy)
 priv struct Rules {
     /// The bug to catch: an approval left in the queue after use.
     reuse: bool
@@ -35,7 +36,7 @@ impl verify.Model<Queue, Act> for Rules {
         out.push(.Expire)
     }
     fn step(m: Rules, s: Queue, a: Act) -> Option<Queue> {
-        let next = s.clone()
+        let next = s
         match a {
             .Wait => {
                 if s.age >= 12 { return .None }

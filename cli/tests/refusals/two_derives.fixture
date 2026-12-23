@@ -1,0 +1,5 @@
+// expect: duplicate_definition
+namespace notes
+
+@derive(vessel.Command, vessel.Danger)
+pub fn f() -> bool { true }

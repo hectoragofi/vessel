@@ -9,6 +9,16 @@ priv fn shell(words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError
     let _ = std.sys.Process.run(cmd)?
 }
 
+priv fn hard_link(link: str, target: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("cmd")
+    cmd.args.push("/c")
+    cmd.args.push("mklink")
+    cmd.args.push("/H")
+    cmd.args.push(link.replace("/", "\\"))
+    cmd.args.push(target.replace("/", "\\"))
+    let _ = std.sys.Process.run(cmd)?
+}
+
 priv fn junction(link: str, target: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = std.sys.command("cmd")
     cmd.args.push("/c")
@@ -108,12 +118,12 @@ test "rehearse, approve, apply and undo on a real Windows folder" {
             std.sys.write_text("$base/audit.log", "")?
             let before = snapshot(app)?
             provide { Files([app.clone()], true) } {
-                provide { TestApp, Says(true) } {
-                    let server = Server.new("$base/audit.log")
+                provide { TestApp } {
+                    let server = Server.new("$base/audit.log", "$base/state")
                     let r = send(mut server, bot(), "shuffle", "{}")
                     assert snapshot(app)? == before
                     let .Some(id) = r.approval else { return }
-                    let done = server.review(id)
+                    let done = server.answer(id, true)
                     assert first(done).contains("vessel.changed")
                     assert snapshot(app)? == "/a.txt=SECRET-BODY /moved.txt=two /new/ /new/deep/ /new/deep/n.txt=n"
                     server.undo()?
@@ -125,6 +135,57 @@ test "rehearse, approve, apply and undo on a real Windows folder" {
         }
     } else {
         // Junctions exist only on Windows.
+        assert !(std.os.target() is .Windows)
+    }
+}
+
+test "a crash and a hard link on a real Windows folder" {
+    if std.os.target() is .Windows {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+            let tmp = std.test.TempDir.with_prefix("vessel-crash")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path().replace("\\", "/")
+            let app = "$base/app"
+            std.sys.Fs.make_dir_all("$app/sub")?
+            std.sys.write_text("$app/c.txt", "three")?
+            std.sys.write_text("$app/sub/b.txt", "two")?
+            // `a.txt` is a second name for a file outside the app's folder.
+            std.sys.write_text("$base/outside.txt", "one")?
+            hard_link("$app/a.txt", "$base/outside.txt")?
+            std.sys.write_text("$base/audit.log", "")?
+            let before = snapshot(app)?
+            let stopped: u64 = 0
+            for ok in [6u64, 12, 18, 24] {
+                provide { Crash(ok, 1000000) } {
+                    provide { Files([app.clone()], true) } {
+                        provide { TestApp } {
+                            let server = Server.new("$base/audit.log", "$base/state")
+                            let _ = send(mut server, .Ui, "shuffle", "{}")
+                        }
+                    }
+                }
+                if snapshot(app)? != before { stopped += 1 }
+                provide { Files([app.clone()], true) } {
+                    let server = Server.new("$base/audit.log", "$base/state")
+                    let r = server.recover()?
+                    assert r.failed.is_empty() && r.left_alone.is_empty() && r.damaged.is_empty()
+                    assert snapshot(app)? == before
+                }
+            }
+            assert stopped > 0
+            // A write replaces the name; the file outside keeps its contents.
+            provide { Files([app.clone()], true) } {
+                provide { TestApp } {
+                    let server = Server.new("$base/audit.log", "$base/state")
+                    let r = send(mut server, .Ui, "save", r#"{"path":"a.txt","body":"inside"}"#)
+                    assert first(r).contains("\"ok\":true")
+                }
+            }
+            assert std.sys.Fs.read_text("$app/a.txt")? == "inside"
+            assert std.sys.Fs.read_text("$base/outside.txt")? == "one"
+        }
+    } else {
+        // Hard links and drive paths as used here are Windows'.
         assert !(std.os.target() is .Windows)
     }
 }

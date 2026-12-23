@@ -1,0 +1,5 @@
+// expect: without type parameters
+namespace notes
+
+@derive(vessel.Command)
+pub fn f<T>(x: T) -> bool { true }

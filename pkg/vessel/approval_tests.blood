@@ -1,0 +1,181 @@
+namespace vessel
+
+priv fn state_is(server: Server, id: str, want: State) -> bool {
+    match server.status(bot(), id) { .Some(s) => s.state == want, .None => false }
+}
+
+test "page saves and other calls work while an approval is open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let .Some(id) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"agent"}"#).approval else { return }
+                // The window is open: the request is handed out and nothing waits for it.
+                let shown: bool = match server.approval(id) {
+                    .Some(v) => v.caller == "agent:bot" && v.changes.len() == 1 && v.changes[0].new == "agent",
+                    .None => false,
+                }
+                assert shown
+                assert first(send(mut server, .Ui, "save", r#"{"path":"c.txt","body":"page"}"#)).contains("\"ok\":true")
+                assert first(send(mut server, .Ui, "read", r#"{"path":"c.txt"}"#)).contains("page")
+                assert send(mut server, bot(), "save", r#"{"path":"new","body":"2"}"#).approval.is_some()
+                assert state_is(server, id, .Pending)
+                assert server.approval(id).is_some()
+                assert first(server.answer(id, true)).contains("vessel.changed")
+                assert disk("/app/a.txt") == "agent" && disk("/app/c.txt") == "page"
+            }
+        }
+    }
+}
+
+test "a page save to the same file makes the approval stale" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let .Some(id) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"agent"}"#).approval else { return }
+                let _ = send(mut server, .Ui, "save", r#"{"path":"a.txt","body":"page"}"#)
+                let _ = server.answer(id, true)
+                assert disk("/app/a.txt") == "page"
+                assert state_is(server, id, .Stale)
+            }
+        }
+    }
+}
+
+test "an answer works once, and unknown or expired ids change nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let .Some(id) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"agent"}"#).approval else { return }
+                assert server.answer("a99", true).messages.is_empty()
+                assert server.answer("", true).messages.is_empty()
+                assert server.approval("a99").is_none()
+                assert tree() == start()
+                let _ = server.answer(id, true)
+                assert disk("/app/a.txt") == "agent"
+                put_disk("/app/a.txt", "later")?
+                assert server.answer(id, true).messages.is_empty()
+                assert server.answer(id, false).messages.is_empty()
+                assert disk("/app/a.txt") == "later" && state_is(server, id, .Applied)
+
+                // Expires while the window is open.
+                let .Some(slow) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"slow"}"#).approval else { return }
+                assert server.approval(slow).is_some()
+                std.sys.Clock.Test.advance(std.time.seconds(600))
+                assert server.approval(slow).is_none()
+                let _ = server.answer(slow, true)
+                assert disk("/app/a.txt") == "later" && state_is(server, slow, .Expired)
+                assert server.answer(slow, true).messages.is_empty()
+                assert disk("/app/a.txt") == "later"
+
+                let .Some(quick) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"quick"}"#).approval else { return }
+                std.sys.Clock.Test.advance(std.time.seconds(599))
+                let _ = server.answer(quick, true)
+                assert disk("/app/a.txt") == "quick"
+            }
+        }
+    }
+}
+
+// Rule: the page and agents can't approve anything.
+test "no protocol message answers an approval" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        app_fixture()?
+        provide { Files(["/app"], false) } {
+            provide { TestApp } {
+                let server = Server.new("/data/audit.log", "/data/state")
+                let .Some(id) = send(mut server, bot(), "save", r#"{"path":"a.txt","body":"agent"}"#).approval else { return }
+                let commands: Vec<str> = ["answer", "approve", "vessel.answer", "vessel.approve", "vessel.approval"]
+                for page in [true, false] {
+                    for cmd in commands {
+                        let r = send(mut server, if page { .Ui } else { bot() }, cmd, "{\"id\":\"$id\",\"yes\":true}")
+                        assert refused_as(r, "unknown_command")
+                    }
+                }
+                let raw = "{\"v\":1,\"id\":\"r\",\"cmd\":\"read\",\"args\":{\"path\":\"a.txt\"},\"answer\":\"$id\"}"
+                assert refused_as(server.handle(.Ui, std.bytes.of_str(raw).view_of()), "bad_request")
+                assert tree() == start()
+                assert state_is(server, id, .Pending)
+            }
+        }
+    }
+}
+
+/// An agent's call that relied on something, then `meanwhile` happens outside, then a yes. An empty
+/// `path` changes nothing, an empty `text` removes `path`.
+priv fn relied(on: str, path: str, text: str) -> State needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let server = Server.new("/data/audit.log", "/data/state")
+    let r = send(mut server, bot(), "relying", "{\"on\":\"$on\"}")
+    let .Some(id) = r.approval else { return .Failed }
+    if !path.is_empty() {
+        let edited = try {
+            if text.is_empty() { std.sys.Fs.remove(path)? } else { put_disk(path, text)? }
+        }
+        if edited.is_err() { return .Failed }
+    }
+    let _ = server.answer(id, true)
+    let .Some(s) = server.status(bot(), id) else { return .Failed }
+    // Nothing is applied from a stale preview.
+    if (disk("/app/out") == "<none>") == (s.state == .Applied) { return .Failed }
+    s.state
+}
+
+/// `relied` for a case written `on|path|text`.
+priv fn relied_case(case: str) -> State needs { std.sys.Fs, std.sys.Clock, Session, App } {
+    let parts = case.split("|")
+    relied(parts[0].clone(), parts[1].clone(), parts[2].clone())
+}
+
+test "a file the command read is checked again" {
+    let cases: Vec<str> = ["read|/app/a.txt|other", "read|/app/a.txt|", "hash|/app/a.txt|other", "info|/app/a.txt|longer", "same|/app/c.txt|other"]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                provide { TestApp } { assert relied_case(case) == .Stale }
+            }
+        }
+    }
+}
+
+test "what the command found missing or present is checked again" {
+    let cases: Vec<str> = ["exists|/app/flag|up", "missing|/app/flag|up", "present|/app/a.txt|"]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                provide { TestApp } { assert relied_case(case) == .Stale }
+            }
+        }
+    }
+}
+
+test "a folder listing the command relied on is checked again" {
+    let cases: Vec<str> = ["list|/app/sub/late.txt|x", "list|/app/sub/b.txt|", "root|/app/late.txt|x"]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                provide { TestApp } { assert relied_case(case) == .Stale }
+            }
+        }
+    }
+}
+
+test "changes that don't touch what the command relied on leave the approval good" {
+    // Presence alone was asked for `present`; a listing is names and kinds, not contents.
+    let cases: Vec<str> = ["read||", "exists||", "missing||", "list||", "same||", "read|/app/c.txt|other", "exists|/app/a.txt|other", "present|/app/a.txt|other", "list|/app/sub/b.txt|other"]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            app_fixture()?
+            provide { Files(["/app"], false) } {
+                provide { TestApp } { assert relied_case(case) == .Applied }
+            }
+        }
+    }
+}

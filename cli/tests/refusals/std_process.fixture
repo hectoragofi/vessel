@@ -1,0 +1,5 @@
+// expect: `std.sys.Process` is not a Vessel service
+namespace notes
+
+@derive(vessel.Command)
+pub fn f() -> bool needs { std.sys.Process } { true }

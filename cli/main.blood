@@ -1,0 +1,186 @@
+// `vessel gen <command package> [--ts <file>] [--check]`
+namespace vessel_cli
+
+priv const BLOOD_FILE: str = "vessel_gen.blood"
+priv const DUMP_FILE: str = "vessel_gen_dump_tests.blood"
+
+priv struct Options {
+    priv dir: str
+    priv ts: str
+    priv check: bool
+}
+
+priv const USAGE: str = "usage: vessel gen <command package folder> [--ts <file>] [--check]"
+
+priv fn options(args: [str]) -> Options fails { Problem } {
+    if args.len() < 2 || args[0] != "gen" { fail Problem { message: USAGE } }
+    let dir: str = args[1].clone()
+    let ts: str = ""
+    let check: bool = false
+    loop (i: u64 = 2) {
+        if i >= args.len() { break }
+        if args[i] == "--check" {
+            check = true
+            continue(i + 1)
+        }
+        if args[i] == "--ts" && i + 1 < args.len() {
+            ts = args[i + 1].clone()
+            continue(i + 2)
+        }
+        fail Problem { message: USAGE }
+    }
+    if ts.is_empty() { ts = std.path.join(dir, "commands.ts") }
+    Options { dir, ts, check }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't read $path" },
+        std.Malformed { .. } => fail Problem { message: "$path is not UTF-8" },
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't write $path" },
+    }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !exists(path) { return }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't remove $path") }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Runs `blood` inside `dir` and answers its standard output.
+priv fn blood(dir: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let program: str = std.sys.Env.var("BLOOD") ?? "blood"
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    for a in args { cmd.args.push(a.clone()) }
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't run `$program`; put blood on PATH or set BLOOD" },
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail Problem { message: "`blood ${std.text.join(args.to_vec(), " ")}` failed:\n${out.stdout}${out.stderr}" }
+    }
+    "${out.stdout}\n${out.stderr}"
+}
+
+/// Writes the generated Blood file into the package and answers it with the TypeScript.
+priv fn generate(o: Options, ns: str, app: str) -> (str, str, Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let out_path: str = std.path.join(o.dir, BLOOD_FILE)
+    write(out_path, render_stub(ns, app))?
+    let map: str = blood(o.dir, ["--json", "map", ".", "--sig", "--all", "--limit", "1000000"])?
+    let names: Vec<str> = commands_in_map(first_json(map))?
+    let bad: Vec<str> = name_problems(names.view_of())
+    if !bad.is_empty() { fail Problem { message: std.text.join(bad, "\n") } }
+
+    write(out_path, render_specs(ns, app, names.view_of()))?
+    let dump_path: str = std.path.join(o.dir, DUMP_FILE)
+    write(dump_path, render_dump_test(ns))?
+    defer remove(dump_path)
+    let dump: str = blood(o.dir, ["test", "-k", "vessel gen type dump", "--show-output", "."])?
+    let commands: Vec<vessel_cli.Command> = read_dump(dump, names.view_of())?
+    remove(dump_path)
+
+    let code: str = render_blood(ns, app, commands.view_of())
+    write(out_path, code)?
+    let _ = blood(o.dir, ["check", "."])?
+    (code, render_ts(commands.view_of()), names)
+}
+
+/// The line of `output` that is the JSON.
+priv fn first_json(output: str) -> str {
+    for line in output.lines() {
+        if line.starts_with("{") { return line.clone() }
+    }
+    ""
+}
+
+priv fn put_back(path: str, old: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    if old is .Some(text) {
+        try { write(path, text)? } catch { Problem { message } => std.sys.Stdio.eprintln(message) }
+    } else {
+        remove(path)
+    }
+}
+
+/// FFI declarations in any source file of the package.
+priv fn ffi_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "can't list $dir" },
+    }
+    for e in entries {
+        let path: str = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            if e.name != ".blood" {
+                for p in ffi_in(path)? { out.push(p.clone()) }
+            }
+        } else if e.name.ends_with(".blood") {
+            for p in ffi_problems(path, read(path)?) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+priv fn run(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let o: Options = options(args)?
+    let manifest: vessel_cli.Manifest = read_manifest(read(std.path.join(o.dir, "package.blood"))?)
+    if !manifest.problems.is_empty() { fail Problem { message: std.text.join(manifest.problems, "\n") } }
+    let ffi: Vec<str> = ffi_in(o.dir)?
+    if !ffi.is_empty() { fail Problem { message: std.text.join(ffi, "\n") } }
+    let ns: str = namespace_of(manifest.name)
+    let out_path: str = std.path.join(o.dir, BLOOD_FILE)
+    let old: Option<str> = if exists(out_path) { .Some(read(out_path)?) } else { .None }
+    let old_ts: str = if exists(o.ts) { read(o.ts)? } else { "" }
+
+    // On any failure, and always under `--check`, the package is left as it was.
+    let made: Result<(str, str, Vec<str>), Problem> = try generate(o, ns, app_of(manifest.name))
+    let (code, ts, names) = match made {
+        .Ok(m) => m.clone(),
+        .Err(e) => {
+            put_back(out_path, old)
+            fail Problem { message: e.message.clone() }
+        },
+    }
+    if !o.check {
+        write(o.ts, ts)?
+        return "wrote $out_path and ${o.ts} (${names.len()} commands)"
+    }
+    put_back(out_path, old)
+    let before: str = old ?? ""
+    let listed: Vec<str> = dispatched(before)
+    let wrong: Vec<str> = []
+    for n in names {
+        if !listed.contains(n) { wrong.push("`$n` is missing from $BLOOD_FILE") }
+    }
+    for n in listed {
+        if !names.contains(n) { wrong.push("$BLOOD_FILE lists `$n`, which is not a command") }
+    }
+    if wrong.is_empty() && before != code { wrong.push("$BLOOD_FILE is out of date") }
+    if old_ts != ts { wrong.push("${o.ts} is out of date") }
+    if !wrong.is_empty() {
+        wrong.push("run `vessel gen ${o.dir}`")
+        fail Problem { message: std.text.join(wrong, "\n") }
+    }
+    "up to date (${names.len()} commands)"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try {
+            let said: str = run(std.os.args().view_of())?
+            std.sys.Stdio.write_out("$said\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(said) }
+            0u8
+        } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            },
+        }
+    }
+}

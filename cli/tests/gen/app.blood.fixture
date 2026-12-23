@@ -1,0 +1,33 @@
+// The app's main package: it only has to provide the generated layer inside `vessel.Files`.
+namespace app
+
+priv fn send(mut server: vessel.Server, caller: vessel.Caller, cmd: str, args: str)
+    needs { std.sys.Fs, std.sys.Clock, vessel.Session, vessel.App } {
+    let text: str = "{\"v\":1,\"id\":\"r1\",\"cmd\":\"$cmd\",\"args\":$args}"
+    let bytes: [u8] = text
+    let response = server.handle(caller.clone(), bytes)
+    for m in response.messages { let _ = dbg("E2E ${caller.text()} $cmd => $m") }
+}
+
+test "end to end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/data")?
+        provide { vessel.Files(["/app"], false) } {
+            provide { notes.App } {
+                let server = vessel.Server.new("/data/audit.log", "/data/state")
+                send(mut server, .Ui, "notes.save", r#"{"path":"a.md","body":"hi","base_hash":null}"#)
+                send(mut server, .Ui, "notes.load", r#"{"path":"a.md"}"#)
+                send(mut server, .Ui, "notes.load", r#"{"path":"gone.md"}"#)
+                send(mut server, .Ui, "notes.load", r#"{"path":"a.md","x":1}"#)
+                send(mut server, .Agent { name: "bot" }, "notes.save", r#"{"path":"b.md","body":"hi","base_hash":null}"#)
+                send(mut server, .Ui, "notes.wipe", r#"{"path":"a.md"}"#)
+                send(mut server, .Ui, "notes.match", r#"{"from":"x"}"#)
+                send(mut server, .Ui, "notes.__proto__", "{}")
+                send(mut server, .Ui, "notes.Note.open", "{}")
+                send(mut server, .Ui, "notes.invoke", r#"{"name":"a","args":"b"}"#)
+                send(mut server, .Ui, "notes.nope", "{}")
+            }
+        }
+    }
+}
