@@ -444,8 +444,11 @@ static void test_content(void) {
         SendMessageW(view.hwnd, WM_COMMAND, MAKEWPARAM(105, BN_CLICKED), (LPARAM)more);
         vwt_pump(50);
     }
-    CHECK(!(GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE) && !vessel_win_pending(), "it leads to the end, and then goes");
     HWND list = GetDlgItem(view.hwnd, 102);
+    if (GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE)
+        LOG("still below: top %d, per page %d, of %d rows", (int)SendMessageW(list, LVM_GETTOPINDEX, 0, 0),
+            (int)SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0), (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0));
+    CHECK(!(GetWindowLongW(more, GWL_STYLE) & WS_VISIBLE) && !vessel_win_pending(), "it leads to the end, and then goes");
     LVITEMW focus = {.state = LVIS_FOCUSED | LVIS_SELECTED, .stateMask = LVIS_FOCUSED | LVIS_SELECTED};
     SendMessageW(list, LVM_SETITEMSTATE, fold, (LPARAM)&focus);
     press(list, VK_SPACE);

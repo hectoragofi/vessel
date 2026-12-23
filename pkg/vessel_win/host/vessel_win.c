@@ -11,6 +11,7 @@
 #include <WebView2.h>
 
 #include "core.h"
+#include "draw.h"
 #include "vessel_win.h"
 #include "win.h"
 
@@ -152,6 +153,32 @@ static void window_gone(void) {
     vq_push_control(&g.queue, VESSEL_WIN_CLOSED);
 }
 
+/* The title bar and what shows before the page has drawn follow Windows' colours, so that a
+ * dark desktop gets no white flash. */
+static COLORREF backdrop(void) {
+    vd_palette p;
+    vd_palette_load(&p, 0);
+    return p.paper;
+}
+
+static void apply_theme(void) {
+    vd_palette p;
+    vd_palette_load(&p, 0);
+    typedef HRESULT(WINAPI * attribute_fn)(HWND, DWORD, LPCVOID, DWORD);
+    HMODULE library = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    attribute_fn attribute = library ? (attribute_fn)(void *)GetProcAddress(library, "DwmSetWindowAttribute") : NULL;
+    BOOL dark = p.dark;
+    if (attribute) attribute(g.hwnd, 20 /* dark title bar */, &dark, sizeof dark);
+    ICoreWebView2Controller2 *c2 = NULL;
+    if (g.controller &&
+        SUCCEEDED(ICoreWebView2Controller_QueryInterface(g.controller, &IID_ICoreWebView2Controller2, (void **)&c2))) {
+        COREWEBVIEW2_COLOR colour = {255, GetRValue(p.paper), GetGValue(p.paper), GetBValue(p.paper)};
+        ICoreWebView2Controller2_put_DefaultBackgroundColor(c2, colour);
+        ICoreWebView2Controller2_Release(c2);
+    }
+    InvalidateRect(g.hwnd, NULL, TRUE);
+}
+
 static void fit(void) {
     RECT r;
     if (g.controller && GetClientRect(g.hwnd, &r)) ICoreWebView2Controller_put_Bounds(g.controller, r);
@@ -175,6 +202,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         fit();
         return 0;
+    case WM_ERASEBKGND: {
+        RECT all;
+        GetClientRect(hwnd, &all);
+        vd_fill((HDC)wp, &all, backdrop());
+        return 1;
+    }
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+        apply_theme();
+        break;
     case WM_MOVE:
         if (g.controller) ICoreWebView2Controller_NotifyParentWindowPositionChanged(g.controller);
         return 0;
@@ -519,6 +557,7 @@ HANDLER(controller_ready, ICoreWebView2CreateCoreWebView2ControllerCompletedHand
         fail(EIO);
         return S_OK;
     }
+    apply_theme();
     fit();
     return S_OK;
 }
@@ -551,7 +590,6 @@ static bool make_window(const wchar_t *title, int width, int height) {
     HINSTANCE module = GetModuleHandleW(NULL);
     WNDCLASSEXW wc = {.cbSize = sizeof wc, .lpfnWndProc = window_proc, .hInstance = module,
                       .lpszClassName = L"VesselWindow", .hCursor = LoadCursorW(NULL, IDC_ARROW),
-                      .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1),
                       .hIcon = LoadIconW(NULL, IDI_APPLICATION)};
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 #ifdef VESSEL_TEST_HIDDEN
@@ -572,8 +610,18 @@ static bool make_window(const wchar_t *title, int width, int height) {
     UINT dpi = GetDpiForWindow(hwnd);
     RECT r = {0, 0, MulDiv(width, (int)dpi, 96), MulDiv(height, (int)dpi, 96)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, ex, dpi);
-    SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    /* never larger than the screen, and wholly on it: at 150 % the page area is 1440 x 1020 */
+    RECT at;
+    MONITORINFO mi = {.cbSize = sizeof mi};
+    if (!GetWindowRect(hwnd, &at) || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
+        return false;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w > mi.rcWork.right - mi.rcWork.left) w = mi.rcWork.right - mi.rcWork.left;
+    if (h > mi.rcWork.bottom - mi.rcWork.top) h = mi.rcWork.bottom - mi.rcWork.top;
+    int x = at.left + w > mi.rcWork.right ? mi.rcWork.right - w : at.left;
+    int y = at.top + h > mi.rcWork.bottom ? mi.rcWork.bottom - h : at.top;
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    apply_theme();
 #ifndef VESSEL_TEST_HIDDEN
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
@@ -863,7 +911,13 @@ int32_t vessel_win_tell(const uint8_t *title, size_t title_len, const uint8_t *t
         fprintf(stderr, "TOLD %s: %s\n", t, b); /* a message box would be a real window */
         fflush(stderr);
 #else
+        /* it can come before any window of ours, so say here that we scale ourselves */
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        HANDLE context = va_modern_controls();
+        ULONG_PTR cookie = 0;
+        bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
         ok = MessageBoxW(NULL, wb, wt, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) != 0;
+        if (active) DeactivateActCtx(0, cookie);
 #endif
     }
     free(t);

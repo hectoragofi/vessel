@@ -1,0 +1,63 @@
+name: toolchain
+description: Blood, LLVM, Node and pnpm on a clean Windows runner
+
+inputs:
+  token:
+    description: The job's own token, to download Blood's build
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Blood publishes no Windows download. This is the one artifact docs/TOOLCHAIN.md names: run
+    # 51186235186 of anomalyco/blood (commit e586e2d8). It expires on 21 January 2027.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: blood
+      with:
+        path: ${{ runner.temp }}/blood-download
+        key: blood-windows-b6022a970cda352964d2e5ed3fab38d76bedc9f6f4f362b1916b576d133a1e2c
+    - if: steps.blood.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        $dir = "$env:RUNNER_TEMP\blood-download"
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        cmd /c "gh api repos/anomalyco/blood/actions/artifacts/17601909761/zip > `"$dir\artifact.zip`""
+        if ($LASTEXITCODE -ne 0) { throw 'the Blood artifact could not be downloaded' }
+        Expand-Archive "$dir\artifact.zip" $dir
+        Remove-Item "$dir\artifact.zip"
+        Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/e586e2d8076a789720155edb95ad0f23c80dc050/tools/install/install.ps1 -OutFile "$dir\install.ps1"
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = "$env:RUNNER_TEMP\blood-download"
+        $zip = "$dir\blood-0.0.19-windows-x86_64.zip"
+        $want = @{
+          $zip                = 'b6022a970cda352964d2e5ed3fab38d76bedc9f6f4f362b1916b576d133a1e2c'
+          "$dir\install.ps1"  = 'f72f76607312ca1250197c0f1548e952a3571ed3009a06af9ac5370835a8eacc'
+        }
+        foreach ($file in $want.Keys) {
+          $got = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($got -ne $want[$file]) { throw "$file has SHA-256 $got, not $($want[$file])" }
+        }
+        $root = "$env:RUNNER_TEMP\blood"
+        & "$dir\install.ps1" -ArchivePath $zip -ChecksumsPath "$dir\SHA256SUMS.txt" -ExpectedSha256 $want[$zip] -InstallRoot $root -NoPathUpdate -SkipDoctor
+        "$root\bin" >> $env:GITHUB_PATH
+        'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+        'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> $env:GITHUB_ENV
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - shell: pwsh
+      run: npm install --global pnpm@9.15.9
+    - shell: pwsh
+      run: |
+        blood --version
+        clang --version
+        node --version
+        pnpm --version
+    # A fresh checkout has to fetch Blood's test package once, before any other blood command.
+    - shell: pwsh
+      run: blood pkg fetch

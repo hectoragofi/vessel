@@ -99,9 +99,12 @@ pub fn ffi_problems(file: str, text: str) -> Vec<str> {
 }
 
 /// The command names in the JSON of `blood --json map --sig`: every `impl vessel.Command for x`
-/// and `impl vessel.Danger for x` outside test files. Sorted.
+/// and `impl vessel.Danger for x` outside test files. Sorted. Some builds of Blood 0.0.19 leave
+/// those rows out, and then the two functions the derives write, `x.spec` and `x.call`, name it.
 pub fn commands_in_map(json: str) -> Vec<str> fails { vessel_cli.Problem } {
     let names: Vec<str> = []
+    let specs: Vec<str> = []
+    let calls: Vec<str> = []
     try {
         let doc: std.json.Doc = std.json.Doc.parse(json)?
         let root = doc.root()
@@ -114,13 +117,30 @@ pub fn commands_in_map(json: str) -> Vec<str> fails { vessel_cli.Problem } {
             for prefix in ["impl vessel.Command for ", "impl vessel.Danger for "] {
                 if sig.starts_with(prefix) { names.push(sig[prefix.len()..sig.len()].clone()) }
             }
+            let own: str = field(row, "name")
+            if sig == "impl $own" && own.ends_with(".spec") { specs.push(own[0..own.len() - 5].clone()) }
+            if sig == "impl $own" && own.ends_with(".call") { calls.push(own[0..own.len() - 5].clone()) }
         }
     } catch {
         std.json.Bad { .. } => fail Problem { message: "`blood map` did not print JSON" },
         _ => ?,
     }
+    if names.is_empty() {
+        for s in specs {
+            if calls.contains(s) { names.push(s.clone()) }
+        }
+    }
     names.sort()
     names
+}
+
+/// Whether a source file has a command, going by its text alone.
+pub fn mentions_command(text: str) -> bool {
+    for line in text.lines() {
+        let t: str = line.trim().clone()
+        if t.starts_with("@derive(") && (t.contains("vessel.Command") || t.contains("vessel.Danger")) { return true }
+    }
+    false
 }
 
 priv fn field(row: std.json.DocNode, key: str) -> str {

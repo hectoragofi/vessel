@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  blood:
+    name: Blood packages, locks and the command line
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          token: ${{ github.token }}
+      - name: blood check
+        run: blood check
+      - name: blood lint
+        run: |
+          for p in pkg/vessel pkg/vessel_mcp pkg/vessel_win examples/notes/commands examples/notes/app cli; do
+            echo "== $p"; blood lint "$p" || exit 1
+          done
+      - name: blood test
+        run: |
+          failed=0
+          for p in pkg/vessel pkg/vessel_mcp pkg/vessel_win examples/notes/commands examples/notes/app cli; do
+            echo "== $p"; blood test "$p" || failed=1
+          done
+          exit $failed
+      - name: Both locks
+        run: bash pkg/vessel/locks/check.sh "$(cygpath -u "$RUNNER_TEMP")/locks"
+      - name: Command line tests
+        run: |
+          pnpm --dir js install --frozen-lockfile
+          sh cli/tests/run.sh "$(cygpath -u "$RUNNER_TEMP")/cli"
+
+  app:
+    name: Windows host, agents and the built app
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          token: ${{ github.token }}
+      - name: Page packages and the MCP clients
+        run: |
+          pnpm --dir examples/notes/web install --frozen-lockfile
+          mkdir -p "$RUNNER_TEMP/mcp"
+          npm install --prefix "$RUNNER_TEMP/mcp" --no-fund --no-audit @modelcontextprotocol/sdk@1.32.3 @modelcontextprotocol/client@2.6.0
+      - name: Agent access with the official MCP clients
+        run: node pkg/vessel_mcp/tests/run.mjs "$RUNNER_TEMP/agents" "$RUNNER_TEMP/mcp"
+      - name: Windows host, build and checks without a window
+        shell: pwsh
+        run: ./pkg/vessel_win/build.ps1
+      - name: Windows host, hidden windows
+        shell: pwsh
+        run: |
+          $work = "$env:RUNNER_TEMP\hidden"
+          New-Item -ItemType Directory -Force "$work\web", "$work\data", "$work\data-dev", "$work\out" | Out-Null
+          Copy-Item pkg\vessel_win\test\web\* "$work\web" -Recurse
+          Set-Content "$work\secret.txt" 'TOPSECRET' -NoNewline
+          $server = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-File', "$PWD\pkg\vessel_win\test\serve.ps1", '-Root', "$work\web", '-Port', '5173', '-Seconds', '600'
+          Start-Sleep 3
+          $failed = 0
+          # The released way, then the page served as `vessel dev` serves it.
+          & pkg\vessel_win\build\hidden\hidden.exe "$work\web" "$work\data" "$work\out"
+          if ($LASTEXITCODE -ne 0) { $failed = 1 }
+          & pkg\vessel_win\build\hidden\hidden.exe "$work\web" "$work\data-dev" "$work\out" http://localhost:5173/
+          if ($LASTEXITCODE -ne 0) { $failed = 1 }
+          Stop-Process $server -ErrorAction SilentlyContinue
+          exit $failed
+      - name: vessel new, dev, build and doctor
+        if: success() || failure()
+        run: node cli/tests/app.mjs "$RUNNER_TEMP/new-app" "$RUNNER_TEMP/mcp"
+      - name: The notes app end to end
+        if: success() || failure()
+        run: node examples/notes/test/e2e.mjs "$RUNNER_TEMP/e2e" "$RUNNER_TEMP/mcp"
+
+  web:
+    name: JavaScript and the notes page
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global pnpm@9.15.9
+      - name: js
+        run: |
+          pnpm --dir js install --frozen-lockfile
+          pnpm --dir js typecheck
+          pnpm --dir js test
+          pnpm --dir js build
+      - name: notes page
+        run: |
+          cd examples/notes/web
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm exec playwright-core install chromium-headless-shell
+          pnpm check
+
+  # Real windows, the real mouse and keyboard: only ever on a runner nobody is using.
+  desktop:
+    name: Real windows on a real desktop
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          token: ${{ github.token }}
+      - name: A screen of 1920 x 1080
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: MCP client
+        run: |
+          mkdir -p "$RUNNER_TEMP/mcp"
+          npm install --prefix "$RUNNER_TEMP/mcp" --no-fund --no-audit @modelcontextprotocol/sdk@1.32.3
+      - name: Desktop check
+        run: node examples/notes/test/desktop.mjs "$RUNNER_TEMP/desktop" "$RUNNER_TEMP/mcp"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() || failure()
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/desktop/screenshots
+          retention-days: 14

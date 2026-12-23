@@ -146,6 +146,34 @@ static void state_of(const entry *e, char *out, size_t cap) {
 
 /* ---- what is shown ---- */
 
+/* The one column is as wide as what the list shows, which a scroll bar makes narrower. */
+static void fit_column(HWND list) {
+    RECT in;
+    GetClientRect(list, &in);
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, in.right);
+}
+
+/* The width of a button that is only words, so its words stand at the margin. */
+static int link_width(int id) {
+    wchar_t label[64] = L"";
+    GetWindowTextW(item(id), label, 64);
+    SIZE size = {0};
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, shown.fonts.note_strong);
+    GetTextExtentPoint32W(dc, label, (int)wcslen(label), &size);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    return size.cx + VD(22, shown.fonts.dpi);
+}
+
+/* A control that went away or can't be pressed must not keep the keyboard. */
+static void keep_focus(void) {
+    HWND at = GetFocus();
+    if (!at || GetParent(at) != shown.hwnd) return;
+    if ((GetWindowLongW(at, GWL_STYLE) & WS_VISIBLE) && IsWindowEnabled(at)) return;
+    SetFocus(shown.count ? item(ID_ENTRIES) : shown.hwnd);
+}
+
 static void show_part(int id, bool on) { ShowWindow(item(id), on ? SW_SHOWNA : SW_HIDE); }
 
 /* Which controls show, what they say and what can be pressed. Nothing moves here. */
@@ -173,6 +201,7 @@ static void update(void) {
     }
     set_words(ID_NOTICE, shown.notice);
     EnableWindow(item(ID_UNDO), some && diff_is_picked() && !*shown.items[shown.at].changed);
+    keep_focus();
     InvalidateRect(shown.hwnd, NULL, TRUE);
 }
 
@@ -185,8 +214,7 @@ static void fill_changes(void) {
     int cols = text > 0 ? text / shown.fonts.cell : 1;
     vm_wrap(shown.diff, (unsigned)(cols < 400 ? cols : 400));
     SendMessageW(list, LVM_SETITEMCOUNT, vm_count(shown.diff), LVSICF_NOSCROLL);
-    GetClientRect(list, &in);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, in.right);
+    fit_column(list);
     InvalidateRect(list, NULL, TRUE);
 }
 
@@ -207,7 +235,7 @@ static void layout(void) {
 
     /* each button's window has 3 units around it for the focus ring */
     MoveWindow(item(ID_UNDO), w - m + S(3) - S(178), foot, S(178), S(40), TRUE);
-    MoveWindow(item(ID_CLEAR), m - S(3), foot, S(120), S(40), TRUE);
+    MoveWindow(item(ID_CLEAR), m - S(11), foot, link_width(ID_CLEAR), S(40), TRUE);
     MoveWindow(item(ID_NOTICE), x, foot + S(2), rw - S(190), S(36), TRUE);
     /* Keep stands where Clear did, so a second click there deletes nothing */
     MoveWindow(item(ID_KEEP), m - S(3), foot, S(112), S(40), TRUE);
@@ -217,9 +245,7 @@ static void layout(void) {
     MoveWindow(item(ID_EMPTY), m, h / 2 - S(48), w - 2 * m, S(32), TRUE);
     MoveWindow(item(ID_ABOUT), m, h / 2 - S(8), w - 2 * m, S(44), TRUE);
 
-    RECT in;
-    GetClientRect(item(ID_ENTRIES), &in);
-    SendMessageW(item(ID_ENTRIES), LVM_SETCOLUMNWIDTH, 0, in.right);
+    fit_column(item(ID_ENTRIES));
     fill_changes();
     update();
 #undef S
@@ -383,6 +409,7 @@ static LRESULT notify(NMHDR *n) {
     }
     if (row >= 0 && shown.diff && vm_open(shown.diff, (size_t)row)) {
         SendMessageW(n->hwndFrom, LVM_SETITEMCOUNT, vm_count(shown.diff), LVSICF_NOSCROLL);
+        fit_column(n->hwndFrom);
         InvalidateRect(n->hwndFrom, NULL, FALSE);
     }
     return 0;
@@ -392,7 +419,7 @@ static void confirm(bool on) {
     shown.confirming = on;
     update();
 #ifndef VESSEL_TEST_HIDDEN
-    SetFocus(item(on ? ID_KEEP : ID_ENTRIES));
+    SetFocus(on ? item(ID_KEEP) : shown.count ? item(ID_ENTRIES) : shown.hwnd);
 #endif
 }
 
@@ -546,10 +573,23 @@ static bool control(const wchar_t *cls, const char *text, DWORD style, int id) {
                            GetModuleHandleW(NULL), NULL) != NULL;
 }
 
-/* Creation order is the Tab order, and a static before a list is its label. */
+/* The changes, reached with the keyboard, show where they are. */
+static LRESULT CALLBACK changes_proc(HWND list, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC base = shown.list_proc;
+    LRESULT result = CallWindowProcW(base, list, msg, wp, lp);
+    if (msg == WM_SETFOCUS && CallWindowProcW(base, list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_FOCUSED) < 0) {
+        LVITEMW first = {.state = LVIS_FOCUSED | LVIS_SELECTED, .stateMask = LVIS_FOCUSED | LVIS_SELECTED};
+        WPARAM top = (WPARAM)CallWindowProcW(base, list, LVM_GETTOPINDEX, 0, 0);
+        CallWindowProcW(base, list, LVM_SETITEMSTATE, top, (LPARAM)&first);
+    }
+    return result;
+}
+
+/* Creation order is the Tab order and the order a screen reader goes in, and a static before a
+ * list is its label. */
 static bool controls(void) {
     ULONG_PTR cookie = 0;
-    HANDLE context = vw_modern_controls();
+    HANDLE context = va_modern_controls();
     bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
     typedef BOOL(WINAPI * init_fn)(const INITCOMMONCONTROLSEX *);
     HMODULE library = LoadLibraryW(L"comctl32.dll");
@@ -579,6 +619,7 @@ static bool controls(void) {
         ok = SendMessageW(item(lists[i]), LVM_INSERTCOLUMNW, 0, (LPARAM)&column) == 0;
         SendMessageW(item(lists[i]), LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
     }
+    if (ok) shown.list_proc = (WNDPROC)SetWindowLongPtrW(item(ID_CHANGES), GWLP_WNDPROC, (LONG_PTR)changes_proc);
     if (active) DeactivateActCtx(0, cookie);
     return ok;
 }
@@ -631,7 +672,7 @@ static void front(void) {
 #ifndef VESSEL_TEST_HIDDEN
     ShowWindow(shown.hwnd, IsIconic(shown.hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(shown.hwnd);
-    SetFocus(item(ID_ENTRIES));
+    SetFocus(shown.count ? item(ID_ENTRIES) : shown.hwnd);
 #endif
 }
 
@@ -774,6 +815,7 @@ int32_t vessel_win_history(const uint8_t *json, size_t len) {
     }
     shown.filling = true;
     SendMessageW(item(ID_ENTRIES), LVM_SETITEMCOUNT, n, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    fit_column(item(ID_ENTRIES));
     shown.filling = false;
     select_row();
     update();

@@ -18,10 +18,11 @@ void va_pop(void);
 bool va_filter(MSG *msg);         /* keyboard handling of the approval window */
 void va_deny_all(void);
 void va_clear(void);              /* drops everything, with no answers */
+/* The activation context of the current common controls, or INVALID_HANDLE_VALUE. */
+HANDLE va_modern_controls(void);
 
-/* System parts loaded when first needed (approve.c). */
+/* A system function loaded when first needed (approve.c). */
 FARPROC vw_entry(const wchar_t *dll, const char *name);
-HANDLE vw_modern_controls(void);
 
 /* history.c, as seen by the message loop */
 void vh_asked(void);              /* the title bar's menu asked for the history */

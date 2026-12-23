@@ -825,14 +825,18 @@ pub struct HistoryEntry {
 
 priv fn kind_in(r: Record) -> str { if r.kind.is_empty() { "edit" } else { r.kind.clone() } }
 
-/// The agent change sets in the history, newest first. For the owner: there is no protocol message
-/// for it.
+/// How many change sets [[vessel.Server.history]] lists: the newest ones.
+pub const HISTORY_LISTED: u64 = 64
+
+/// The newest agent change sets in the history, newest first. For the owner: there is no protocol
+/// message for it.
 pub fn Server.history(mut server: Server)
     -> Vec<HistoryEntry> needs { std.sys.Fs, std.sys.Clock, Session } fails { ApplyError } {
     let folder = undo_folder(mut server)?
     let done = names_ending(folder, ".done")?
     let out: Vec<HistoryEntry> = []
     for i in 0..done.len() {
+        if out.len() == HISTORY_LISTED { break }
         let name = done[done.len() - 1 - i].clone()
         let .Ready(h) = load("$folder/$name") else { continue }
         let files: Vec<HistoryFile> = []
