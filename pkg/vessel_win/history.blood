@@ -130,12 +130,18 @@ priv fn present(mut view: HistoryView, mut server: vessel.Server, open: bool)
     view.last = request.clone()
     if wanted {
         let changes: Vec<vessel.ChangeView> = []
+        let read: bool = true
         try {
             changes = server.history_changes(view.picked)?
         } catch {
-            vessel.ApplyError { .. } => {}
+            vessel.ApplyError { message, .. } => {
+                view.notice = "That change can't be shown: $message."
+                read = false
+            }
         }
-        if show_history(with_changes(request, changes.view_of())) {
+        if !read {
+            request = history_request(history.view_of(), view.picked, view.notice, open, stored)
+        } else if show_history(with_changes(request, changes.view_of())) {
             view.has = view.picked.clone()
             view.open = true
             return

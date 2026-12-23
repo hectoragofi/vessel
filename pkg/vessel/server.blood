@@ -529,12 +529,12 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     let parsed: Result<Request, Reject> = try parse_request(bytes)
     let request: Request = match parsed {
         .Ok(r) => r.clone(),
-        .Err(e) => return refused(outside.clone(), actor(who, ""), e.id, e.code, e.message),
+        .Err(e) => return refused(outside, actor(who, ""), e.id, e.code, e.message),
     }
     let id = request.id.clone()
     let name = request.cmd.clone()
     if !wired() {
-        return refused(outside.clone(), actor(who, name), id, .Denied, "the app's commands are not running on the sandbox")
+        return refused(outside, actor(who, name), id, .Denied, "the app's commands are not running on the sandbox")
     }
     let found: u64 = 0
     let declared: Risk = .Write
@@ -547,22 +547,22 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
         services = spec.services.clone()
         schema = spec.args_schema.clone()
     }
-    if found == 0 { return refused(outside.clone(), actor(who, name), id, .UnknownCommand, "no such command") }
-    if found > 1 { return refused(outside.clone(), actor(who, name), id, .Denied, "the command is registered twice") }
+    if found == 0 { return refused(outside, actor(who, name), id, .UnknownCommand, "no such command") }
+    if found > 1 { return refused(outside, actor(who, name), id, .Denied, "the command is registered twice") }
     let decision = decide(caller, services.view_of(), declared)
     let log: Log = if risk_for(services.view_of(), declared) == .Some(.Read) { outside.clone() } else { server.main_log() }
-    if decision == .Refuse { return refused(log.clone(), actor(who, name), id, .Denied, "not allowed") }
+    if decision == .Refuse { return refused(log, actor(who, name), id, .Denied, "not allowed") }
     let bad: str = ""
     try {
         let _ = read_args(request.args, schema)?
     } catch {
         Mismatch { message } => bad = message.clone(),
     }
-    if !bad.is_empty() { return refused(log.clone(), actor(who, name), id, .BadArgs, bad) }
+    if !bad.is_empty() { return refused(log, actor(who, name), id, .BadArgs, bad) }
 
     let mode: Mode = if decision == .ReadOnly { .ReadOnly } else { .Rehearse }
     let ran: Ran = execute(name, request.args, mode)
-    if ran.error is .Some(e) { return refused(log.clone(), actor(who, name), id, e.code, e.message) }
+    if ran.error is .Some(e) { return refused(log, actor(who, name), id, e.code, e.message) }
 
     if decision == .ReadOnly {
         if !logged(if caller is .Agent(_) { server.reads_log() } else { server.main_log() }, actor(who, name), "ran", [], []) {
@@ -589,7 +589,7 @@ pub fn Server.handle(mut server: Server, caller: Caller, bytes: [u8])
     let extra: u64 = 0
     for c in ran.changes { extra += bytes_of(c.before) + bytes_of(c.after) }
     if server.pending.len() >= MAX_PENDING || held + extra > 2 * MAX_RECORDED {
-        return refused(log.clone(), actor(who, name), id, .Failed, "too many calls are waiting for approval")
+        return refused(log, actor(who, name), id, .Failed, "too many calls are waiting for approval")
     }
     if !logged(server.main_log(), actor(who, name), "waiting", ran.changes.view_of(), ran.moves.view_of()) {
         return reply(failure_text(id, .Failed, "the audit log can't be written"))

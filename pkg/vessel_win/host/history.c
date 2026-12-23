@@ -444,8 +444,8 @@ static void apply_theme(void) {
 }
 
 static void fonts(void) {
-    int small[] = {ID_STATE, ID_NOTICE, ID_QUESTION, ID_ABOUT};
-    for (int i = 0; i < 4; i++) SendMessageW(item(small[i]), WM_SETFONT, (WPARAM)shown.fonts.body, FALSE);
+    int body[] = {ID_STATE, ID_NOTICE, ID_QUESTION, ID_ABOUT};
+    for (int i = 0; i < 4; i++) SendMessageW(item(body[i]), WM_SETFONT, (WPARAM)shown.fonts.body, FALSE);
     SendMessageW(item(ID_EMPTY), WM_SETFONT, (WPARAM)shown.fonts.title, FALSE);
 }
 

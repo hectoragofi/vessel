@@ -773,7 +773,7 @@ int32_t vessel_win_ask(const uint8_t *json, size_t len) {
         changes[i] = (vt_change){row[PATH].str, row[KIND].str, row[OLD].str, row[NEW].str};
     }
     vm_input in = {f[CALLER].str, f[COMMAND].str, f[SUMMARY].str, f[DETAILS].str, changes, n,
-                   f[PREVIEW].boolean, f[SOURCE].present && !strcmp(f[SOURCE].str, "page")};
+                   f[PREVIEW].boolean, f[SOURCE].present && !strcmp(f[SOURCE].str, "page"), false};
     vm *view = vm_build(&in);
     if (!view) goto done; /* e.g. a kind of change we don't know */
 
